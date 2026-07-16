@@ -1,0 +1,14 @@
+/target/
+
+.DS_Store
+.idea/
+.vscode/
+*.rs.bk
+
+.env
+.env.*
+!.env.example
+*.key
+*.p12
+*.pem
+*.pfx

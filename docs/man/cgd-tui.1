@@ -1,0 +1,72 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH cgd-tui 1  "tui "
+.SH NAME
+cgd\-tui \- Launch the interactive Coragrid terminal interface
+.SH SYNOPSIS
+\fBcgd tui\fR [\fB\-\-no\-mouse\fR] [\fB\-\-profile\fR] [\fB\-\-output\fR] [\fB\-\-theme\fR] [\fB\-\-json\fR] [\fB\-\-no\-color\fR] [\fB\-\-quiet\fR] [\fB\-v\fR|\fB\-\-verbose\fR]... [\fB\-\-timeout\fR] [\fB\-\-api\-base\-url\fR] [\fB\-\-no\-pager\fR] [\fB\-h\fR|\fB\-\-help\fR]
+.SH DESCRIPTION
+Launch the interactive Coragrid terminal interface
+.SH OPTIONS
+.TP
+\fB\-\-no\-mouse\fR
+Disable mouse capture while the terminal interface is active
+.TP
+\fB\-\-profile\fR \fI<PROFILE>\fR
+Select a local configuration profile
+.TP
+\fB\-\-output\fR \fI<OUTPUT>\fR
+Select the output representation
+.br
+
+.br
+\fIPossible values:\fR
+.RS 14
+.IP \(bu 2
+table
+.IP \(bu 2
+json
+.IP \(bu 2
+jsonl
+.IP \(bu 2
+csv
+.RE
+.TP
+\fB\-\-theme\fR \fI<THEME>\fR [default: dark]
+Select a terminal theme
+.br
+
+.br
+\fIPossible values:\fR
+.RS 14
+.IP \(bu 2
+dark
+.IP \(bu 2
+light
+.IP \(bu 2
+mono
+.RE
+.TP
+\fB\-\-json\fR
+Convenience alias for \-\-output json
+.TP
+\fB\-\-no\-color\fR
+Disable ANSI color output
+.TP
+\fB\-\-quiet\fR
+Print the primary identifier only where supported
+.TP
+\fB\-v\fR, \fB\-\-verbose\fR
+Increase diagnostic detail without exposing credentials or response bodies
+.TP
+\fB\-\-timeout\fR \fI<TIMEOUT>\fR
+Bound the complete request, such as 500ms, 10s, or 2m
+.TP
+\fB\-\-api\-base\-url\fR \fI<URL>\fR
+Override the API endpoint. Remote endpoints must use HTTPS
+.TP
+\fB\-\-no\-pager\fR
+Disable paging of human output. Paging is currently off by default
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
