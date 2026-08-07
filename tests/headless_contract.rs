@@ -854,7 +854,7 @@ fn config_commands_create_select_and_list_validated_profiles() {
     assert_eq!(value["current_profile"], "team");
     assert_eq!(value["profiles"], json!(["default", "team"]));
 
-    let written = std::fs::read_to_string(config_root.join("cgd/config.toml")).unwrap();
+    let written = std::fs::read_to_string(isolated_config_file(&config_root)).unwrap();
     assert!(written.contains("current_profile = \"team\""));
     assert!(!written.to_ascii_lowercase().contains("secret"));
     let _ = std::fs::remove_dir_all(config_root);
@@ -878,7 +878,7 @@ fn interactive_login_refuses_non_tty_and_local_logout_is_idempotent() {
     let login = invoke(&["auth", "login"]);
     assert_eq!(login.status.code(), Some(2));
     assert!(stderr(&login).contains("requires an interactive terminal"));
-    assert!(!config_root.join("cgd/config.toml").exists());
+    assert!(!isolated_config_file(&config_root).exists());
 
     let logout = invoke(&["--output", "json", "auth", "logout"]);
     assert_eq!(logout.status.code(), Some(0), "{}", stderr(&logout));
@@ -1218,6 +1218,29 @@ fn configured_cgd_command<const N: usize>(
 fn isolated_config_root() -> PathBuf {
     let sequence = TEST_DIRECTORY_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     std::env::temp_dir().join(format!("cgd-contract-{}-{sequence}", std::process::id()))
+}
+
+#[cfg(target_os = "macos")]
+fn isolated_config_file(config_root: &std::path::Path) -> PathBuf {
+    config_root
+        .join("Library")
+        .join("Application Support")
+        .join("com.Coragrid.cgd")
+        .join("config.toml")
+}
+
+#[cfg(target_os = "windows")]
+fn isolated_config_file(config_root: &std::path::Path) -> PathBuf {
+    config_root
+        .join("Coragrid")
+        .join("cgd")
+        .join("config")
+        .join("config.toml")
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn isolated_config_file(config_root: &std::path::Path) -> PathBuf {
+    config_root.join("cgd").join("config.toml")
 }
 
 fn header(headers: &HeaderMap, name: &str) -> Option<String> {

@@ -26,7 +26,7 @@ Do not open a public issue, discussion, or pull request for a suspected
 vulnerability.
 
 1. Prefer GitHub's private vulnerability reporting for the public repository:
-   <https://github.com/Coragrid/cgd/security/advisories/new>.
+   <https://github.com/coragrid/cgd/security/advisories/new>.
 2. If private vulnerability reporting is unavailable, email
    [contact@coragrid.com](mailto:contact@coragrid.com) with the subject
    `[SECURITY: cgd]`. Send only a non-sensitive summary in the first message
