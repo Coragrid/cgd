@@ -1,0 +1,16 @@
+version: 2
+
+updates:
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 0
+    pull-request-branch-name:
+      prefix: "chore"
+      template: "{prefix}/{name}"
+      word-separator: "-"
+      branch-name-case: "lowercase"
+    commit-message:
+      prefix: "chore"
+      include: "scope"

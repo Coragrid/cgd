@@ -11,7 +11,7 @@ for Coragrid's source-linked private-market data infrastructure.
 Install the alpha from crates.io
 
 ```bash
-cargo install cgd --version 0.1.0-alpha.1 --locked
+cargo install cgd --version 0.1.0-alpha.2 --locked
 ```
 
 Authenticate and launch the terminal interface:
@@ -49,7 +49,7 @@ controls, or use `cgd --help` to explore headless commands and output formats.
 `cgd` requires Rust 1.88 or newer.
 
 ```bash
-git clone https://github.com/Coragrid/cgd.git
+git clone https://github.com/coragrid/cgd.git
 cd cgd
 cargo build --locked
 ```

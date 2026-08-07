@@ -468,6 +468,7 @@ fn config_path() -> Result<PathBuf, CgdError> {
 fn platform_config_directory(config_base: PathBuf, data_base: PathBuf) -> PathBuf {
     #[cfg(target_os = "macos")]
     {
+        let _ = config_base;
         // Preserve ProjectDirs' established macOS location. Apple reserves
         // Preferences for plist-style preferences; cgd stores editable TOML.
         data_base.join("com.Coragrid.cgd")
