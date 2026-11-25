@@ -23,7 +23,7 @@ mod tui;
 use cli::{AuthSubcommand, Cli, Command, ConfigSubcommand};
 use config::{EffectiveConfig, OutputFormat};
 use error::{CgdError, ExitStatus};
-use output::Renderer;
+use output::{escape_terminal_controls, Renderer};
 
 /// Returns the compiled command tree for repository-owned documentation tools.
 ///
@@ -64,9 +64,13 @@ pub async fn entrypoint() -> std::process::ExitCode {
         Err(error) => {
             let status = error.exit_status();
             if !matches!(error, CgdError::Interrupted) {
-                let _ = writeln!(stderr, "error: {error}");
+                let _ = writeln!(
+                    stderr,
+                    "error: {}",
+                    escape_terminal_controls(&error.to_string())
+                );
                 if let Some(request_id) = error.request_id() {
-                    let _ = writeln!(stderr, "request: {request_id}");
+                    let _ = writeln!(stderr, "request: {}", escape_terminal_controls(request_id));
                 }
             }
             std::process::ExitCode::from(status.code())
@@ -80,11 +84,7 @@ async fn run<W: Write, E: Write>(
     stderr: &mut E,
 ) -> Result<ExitStatus, CgdError> {
     let Some(command) = cli.command.as_ref() else {
-        let mut command = Cli::command();
-        command
-            .write_long_help(&mut *stdout)
-            .map_err(CgdError::from)?;
-        writeln!(stdout)?;
+        Cli::command().print_help()?;
         return Ok(ExitStatus::Success);
     };
 
@@ -143,10 +143,7 @@ fn requested_tui(cli: &Cli) -> Option<tui::TuiOptions> {
         Some(Command::Tui(arguments)) => Some(tui::TuiOptions {
             mouse: !arguments.no_mouse,
             theme: arguments.theme,
-        }),
-        None if tui::is_suitable(cli) => Some(tui::TuiOptions {
-            mouse: true,
-            theme: cli::ThemeArg::Dark,
+            search_page_size: tui::DEFAULT_TUI_SEARCH_PAGE_SIZE,
         }),
         _ => None,
     }

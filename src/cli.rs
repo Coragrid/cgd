@@ -7,10 +7,9 @@ use crate::error::CgdError;
 #[derive(Debug, Parser)]
 #[command(
     name = "cgd",
+    bin_name = "cgd",
     version,
-    about = "Source-linked private-market data from Coragrid",
-    long_about = "The official Coragrid CLI. Explicit commands are deterministic and headless; stdout is data and stderr is diagnostics.",
-    disable_help_subcommand = true
+    about = "Source-linked private-market data from Coragrid. Stdout is data and stderr is diagnostics."
 )]
 pub struct Cli {
     /// Select a local configuration profile.
@@ -79,6 +78,8 @@ pub enum Command {
     Resolve(ResolveArgs),
     /// Search and retrieve canonical companies.
     Companies(CompaniesCommand),
+    /// Trace relationship and ownership facts to their evidence.
+    Facts(FactsCommand),
     /// Inspect rights-qualified source document metadata.
     Documents(DocumentsCommand),
     /// Launch the interactive Coragrid terminal interface.
@@ -145,14 +146,26 @@ pub enum ConfigKey {
     ConfigPath,
 }
 
+/// Fails every `--country` value: the flag was renamed `--address-country`.
+fn removed_country(_value: &str) -> Result<(), String> {
+    Err(
+        "--country was replaced by --address-country (ISO 3166-1 alpha-2 address country)"
+            .to_owned(),
+    )
+}
+
 #[derive(Debug, Args)]
 pub struct ResolveArgs {
     /// Company name, domain, or permanent co_ identifier.
     pub query: String,
 
-    /// ISO 3166-1 alpha-2 jurisdiction hint.
+    /// Address country, ISO 3166-1 alpha-2.
     #[arg(long, value_name = "ISO2")]
-    pub country: Option<String>,
+    pub address_country: Option<String>,
+
+    /// Registration jurisdiction, ISO 3166-1 alpha-2 or ISO 3166-2.
+    #[arg(long, value_name = "CODE")]
+    pub jurisdiction: Option<String>,
 
     /// Canonical company domain hint.
     #[arg(long)]
@@ -169,6 +182,10 @@ pub struct ResolveArgs {
     /// Exit with code 5 unless exactly one company resolves.
     #[arg(long)]
     pub require_unique: bool,
+
+    // The removed `--country`, recognised only to name its replacement.
+    #[arg(long = "country", hide = true, value_name = "ISO2", value_parser = removed_country)]
+    pub removed_country: Option<()>,
 }
 
 #[derive(Debug, Args)]
@@ -180,11 +197,25 @@ pub struct CompaniesCommand {
 #[derive(Debug, Subcommand)]
 pub enum CompaniesSubcommand {
     /// Search canonical company profiles.
-    Search(CompanySearchArgs),
+    Search(Box<CompanySearchArgs>),
     /// Get one canonical company by permanent co_ identifier.
     Get(CompanyGetArgs),
     /// List current source-attributed officers for a canonical company.
     Officers(CompanyOfficersArgs),
+    /// List the direct holders of a canonical company.
+    ///
+    /// One row per register holder row: interests toward a person or a
+    /// registered unit, then holder statements that attached to no unit,
+    /// served as written. Requires companies:read with ownership:read, or
+    /// with ownership:corporate, which withholds the natural-person rows and
+    /// counts them.
+    Ownership(CompanyOwnershipArgs),
+    /// List the declared and computed beneficial owners of a canonical company.
+    ///
+    /// Requires companies:read and ownership:read.
+    BeneficialOwners(CompanyBeneficialOwnersArgs),
+    /// Show the unit a canonical company belongs to and its units.
+    Relationships(CompanyRelationshipsArgs),
 }
 
 #[derive(Debug, Args)]
@@ -201,6 +232,61 @@ pub struct CompanyOfficersArgs {
     /// Maximum current officer records to return.
     #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u16).range(1..=200))]
     pub limit: u16,
+}
+
+#[derive(Debug, Args)]
+pub struct CompanyOwnershipArgs {
+    /// Permanent Coragrid company ID.
+    pub company_id: String,
+
+    /// Maximum holder rows to return.
+    #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u16).range(1..=200))]
+    pub limit: u16,
+}
+
+#[derive(Debug, Args)]
+pub struct CompanyBeneficialOwnersArgs {
+    /// Permanent Coragrid company ID.
+    pub company_id: String,
+
+    /// Maximum beneficial-owner rows to return.
+    #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u16).range(1..=200))]
+    pub limit: u16,
+}
+
+#[derive(Debug, Args)]
+pub struct CompanyRelationshipsArgs {
+    /// Permanent Coragrid company ID.
+    pub company_id: String,
+
+    /// Maximum units to return.
+    #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u16).range(1..=200))]
+    pub limit: u16,
+}
+
+#[derive(Debug, Args)]
+pub struct FactsCommand {
+    #[command(subcommand)]
+    pub command: FactsSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum FactsSubcommand {
+    /// Get one fact by permanent fact_ identifier.
+    ///
+    /// The fact's identity and lifecycle and, while it is visible, its
+    /// assertion: status, value, binding and statement as written, events
+    /// and evidence. A restricted, split or tombstoned fact is its identity
+    /// alone. Requires facts:read and companies:read, and ownership:read for
+    /// an ownership fact; a fact the credential may not read answers as an
+    /// unknown ID.
+    Get(FactGetArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct FactGetArgs {
+    /// Permanent Coragrid fact ID.
+    pub fact_id: String,
 }
 
 #[derive(Debug, Args)]
@@ -227,15 +313,26 @@ pub struct DocumentGetArgs {
 
 #[derive(Debug, Args)]
 pub struct CompanySearchArgs {
-    /// Semantic company thesis. Omit only when structured filters are present.
+    /// Company thesis, or a name or registry-number prefix in structured mode.
+    /// Omit only for a filter-only search without --mode.
     #[arg(long)]
     pub query: Option<String>,
 
-    /// ISO 3166-1 alpha-2 country filter.
-    #[arg(long, value_name = "ISO2")]
-    pub country: Vec<String>,
+    /// Search mode: hybrid (the default), semantic or structured. An explicit
+    /// --mode requires --query.
+    #[arg(long, value_enum)]
+    pub mode: Option<SearchModeArg>,
 
-    /// Canonical company status filter.
+    /// Address country, ISO 3166-1 alpha-2.
+    #[arg(long, value_name = "ISO2")]
+    pub address_country: Vec<String>,
+
+    /// Registration jurisdiction, ISO 3166-1 alpha-2 or ISO 3166-2. Requires
+    /// --mode structured and --query.
+    #[arg(long, value_name = "CODE")]
+    pub jurisdiction: Option<String>,
+
+    /// Company status category filter: active, inactive or unknown (repeatable).
     #[arg(long)]
     pub status: Vec<String>,
 
@@ -244,7 +341,7 @@ pub struct CompanySearchArgs {
     pub company_type: Vec<String>,
 
     /// Page size, bounded by caller entitlement.
-    #[arg(long, default_value_t = 25)]
+    #[arg(long, default_value_t = 50)]
     pub limit: u16,
 
     /// Opaque continuation cursor returned by Coragrid.
@@ -282,6 +379,17 @@ pub struct CompanySearchArgs {
     /// Reporting scope for the financial filter.
     #[arg(long, value_enum, default_value = "company")]
     pub financial_scope: ReportingScopeArg,
+
+    // The removed `--country`, recognised only to name its replacement.
+    #[arg(long = "country", hide = true, value_name = "ISO2", value_parser = removed_country)]
+    pub removed_country: Option<()>,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum SearchModeArg {
+    Hybrid,
+    Semantic,
+    Structured,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -336,9 +444,9 @@ mod tests {
             "search",
             "--query",
             "Nordic automation",
-            "--country",
+            "--address-country",
             "FI",
-            "--country",
+            "--address-country",
             "SE",
             "--limit",
             "25",

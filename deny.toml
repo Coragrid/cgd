@@ -5,7 +5,25 @@
 # as the development dependencies needed to verify the published source.
 
 [advisories]
-ignore = []
+# cargo-deny 0.22 defaults to "workspace"; keep auditing transitive crates too.
+unmaintained = "all"
+
+# zbus 6.0.0 (2026-10-16) absorbed zvariant, zbus_names and zvariant_derive and
+# the standalone crates were marked unmaintained
+# (https://github.com/z-galaxy/zbus/issues/2043). cgd reaches them only through
+# the Secret Service backend of keyring, selected on Unix other than macOS, iOS
+# and Android (keyring -> zbus-secret-service-keyring-store -> secret-service 5
+# -> zbus 5; the store also depends on zbus directly). secret-service 6.0.0
+# (2026-11-22) builds on zbus 6, but as of 2026-11-24 the latest
+# zbus-secret-service-keyring-store, 1.0.1, still requires secret-service ^5
+# and zbus ^5, so the chain stays on zbus 5. Remove these entries by hand once
+# Cargo.lock resolves the chain to zbus 6; cargo-deny only warns
+# `advisory-not-detected` for a stale entry and still passes.
+ignore = [
+  { id = "RUSTSEC-2026-0370", reason = "zvariant: unmaintained notice, absorbed by zbus 6; zbus-secret-service-keyring-store 1.0.1 still requires zbus 5 (2026-11-24)" },
+  { id = "RUSTSEC-2026-0371", reason = "zbus_names: same zbus 6 consolidation" },
+  { id = "RUSTSEC-2026-0372", reason = "zvariant_derive: same zbus 6 consolidation" },
+]
 
 [licenses]
 confidence-threshold = 0.8

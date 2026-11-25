@@ -8,17 +8,20 @@ for Coragrid's source-linked private-market data infrastructure.
 
 ## Quickstart
 
-Install the alpha from crates.io
+The current release is `0.3.1`. Install the latest release from crates.io:
 
 ```bash
-cargo install cgd --version 0.1.0-alpha.2 --locked
+cargo install cgd --locked
 ```
+
+`cgd` requires Coragrid's OpenAPI 3.2 contract: resolve and search use HTTP
+`QUERY`, with no POST fallback.
 
 Authenticate and launch the terminal interface:
 
 ```bash
 cgd auth login
-cgd
+cgd tui
 ```
 
 For automation, provide a scoped key through the environment:
@@ -33,8 +36,8 @@ Installing `cgd` does not grant Coragrid API access. Visit
 
 ## Usage
 
-Run `cgd` in an interactive terminal to open the TUI. Press `F1` for its
-controls, or use `cgd --help` to explore headless commands and output formats.
+Run `cgd tui` to open the TUI. Press `F1` for its controls, or run `cgd help`
+to explore headless commands and output formats.
 
 ## Docs
 
@@ -43,10 +46,11 @@ controls, or use `cgd --help` to explore headless commands and output formats.
 - [Man pages](docs/man)
 - [Contributing](CONTRIBUTING.md)
 - [Security](SECURITY.md)
+- [Changelog](CHANGELOG.md)
 
 ## Building from source
 
-`cgd` requires Rust 1.88 or newer.
+`cgd` requires Rust 1.89 or newer.
 
 ```bash
 git clone https://github.com/coragrid/cgd.git

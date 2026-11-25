@@ -396,7 +396,7 @@ impl EffectiveConfig {
         }
         if workspace.is_some() {
             warnings.push(
-                "workspace selection is recorded locally but is not sent by the company-only alpha API"
+                "workspace selection applies only to local configuration and is not sent with API requests"
                     .to_owned(),
             );
         }
@@ -534,7 +534,7 @@ pub fn set_profile_value(
         }
         ConfigSetKey::Timeout => {
             let timeout = parse_timeout(value)?;
-            let normalized = humantime::format_duration(timeout).to_string();
+            let normalized = format_timeout(timeout);
             profile.timeout = Some(normalized.clone());
             normalized
         }
@@ -602,9 +602,16 @@ pub fn clear_effective_credential_reference(
     {
         profile.credential_ref = None;
         removed = true;
-    } else if file.credential_ref.as_deref() == Some(expected.as_str()) {
-        file.credential_ref = None;
-        removed = true;
+    } else if file
+        .profiles
+        .get(profile_name)
+        .is_none_or(|profile| profile.credential_ref.is_none())
+        && file.credential_ref.as_deref() == Some(expected.as_str())
+    {
+        return Err(CgdError::Conflict(
+            "the selected profile inherits a shared credential reference; profile logout cannot remove it"
+                .to_owned(),
+        ));
     }
 
     if removed {
@@ -664,7 +671,10 @@ fn write_config(path: &Path, file: &ConfigFile) -> Result<(), CgdError> {
 
     let encoded = toml::to_string_pretty(file)
         .map_err(|error| CgdError::Internal(format!("cannot encode configuration: {error}")))?;
+    #[cfg(unix)]
     let mut options = AtomicWriteFile::options();
+    #[cfg(not(unix))]
+    let options = AtomicWriteFile::options();
     #[cfg(unix)]
     {
         use atomic_write_file::unix::OpenOptionsExt as _;
@@ -751,8 +761,94 @@ pub(crate) fn is_loopback_url(url: &Url) -> bool {
     url.host().is_some_and(is_loopback_host)
 }
 
+/// Writes an accepted timeout as `humantime` 2.4.0 wrote it, such as `1m 30s` or `100ms 500us`,
+/// so stored and printed values keep their text.
+pub(crate) fn format_timeout(timeout: Duration) -> String {
+    let (seconds, nanos) = (timeout.as_secs(), u64::from(timeout.subsec_nanos()));
+    [
+        (seconds / 60, "m"),
+        (seconds % 60, "s"),
+        (nanos / 1_000_000, "ms"),
+        (nanos / 1_000 % 1_000, "us"),
+        (nanos % 1_000, "ns"),
+    ]
+    .into_iter()
+    .filter(|(value, _)| *value > 0)
+    .map(|(value, unit)| format!("{value}{unit}"))
+    .collect::<Vec<_>>()
+    .join(" ")
+}
+
+/// Reads what `humantime` 2.4.0 read: numbers with a unit, such as `1m 30s`, `1.5s` or
+/// `90 seconds`. White space may stand anywhere except inside a unit.
+fn parse_duration(text: &str) -> Result<Duration, String> {
+    let mut nanos = 0_u64;
+    let mut rest = text.trim_start();
+    while !rest.is_empty() {
+        if !rest.starts_with(|c: char| c.is_ascii_digit()) {
+            return Err(format!("expected number at {rest:?}"));
+        }
+        let tail =
+            rest.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c.is_whitespace());
+        let number: String = rest[..rest.len() - tail.len()].split_whitespace().collect();
+        let (whole, fraction) = number.split_once('.').unwrap_or((&number, ""));
+        let Ok(digits) = format!("{whole}{fraction}").parse::<u128>() else {
+            return Err(format!("number is malformed or too large at {rest:?}"));
+        };
+        rest = tail.trim_start_matches(|c: char| c.is_ascii_alphabetic() || c == 'µ');
+        // The unit spellings of the match arms below and their order come from the
+        // `humantime` 2.4.0 crate, file `src/duration.rs` (`impl FromStr for Unit`).
+        // `humantime` is licensed `MIT OR Apache-2.0`; cgd uses these spellings under
+        // the MIT license, whose copyright line and permission notice follow.
+        // cgd uses `humantime`'s unit conversions and implements the parsing itself.
+        //
+        // Copyright (c) 2016 The humantime Developers
+        //
+        // Permission is hereby granted, free of charge, to any person obtaining a copy
+        // of this software and associated documentation files (the "Software"), to deal
+        // in the Software without restriction, including without limitation the rights
+        // to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+        // copies of the Software, and to permit persons to whom the Software is
+        // furnished to do so, subject to the following conditions:
+        //
+        // The above copyright notice and this permission notice shall be included in all
+        // copies or substantial portions of the Software.
+        //
+        // THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+        // IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+        // FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+        // AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+        // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+        // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+        // SOFTWARE.
+        let scale = match &tail[..tail.len() - rest.len()] {
+            "nanos" | "nsec" | "ns" => 1,
+            "usec" | "us" | "µs" => 1_000,
+            "millis" | "msec" | "ms" => 1_000_000,
+            "seconds" | "second" | "secs" | "sec" | "s" => 1_000_000_000,
+            "minutes" | "minute" | "min" | "mins" | "m" => 60_000_000_000,
+            "hours" | "hour" | "hr" | "hrs" | "h" => 3_600_000_000_000,
+            "days" | "day" | "d" => 86_400_000_000_000,
+            "weeks" | "week" | "wk" | "wks" | "w" => 604_800_000_000_000,
+            "months" | "month" | "M" => 2_630_016_000_000_000,
+            "years" | "year" | "yr" | "yrs" | "y" => 31_557_600_000_000_000,
+            _ => return Err("use a supported time unit, for example 1s or 100ms".to_owned()),
+        };
+        // A fraction must come out as whole nanoseconds.
+        let mut span = digits.checked_mul(scale);
+        for _ in fraction.chars() {
+            span = span.filter(|span| span % 10 == 0).map(|span| span / 10);
+        }
+        nanos = span
+            .and_then(|span| nanos.checked_add(u64::try_from(span).ok()?))
+            .ok_or("number is too large or more precise than 1ns")?;
+        rest = rest.trim_start();
+    }
+    Ok(Duration::from_nanos(nanos))
+}
+
 fn parse_timeout(value: &str) -> Result<Duration, CgdError> {
-    let duration = humantime::parse_duration(value.trim())
+    let duration = parse_duration(value.trim())
         .map_err(|error| CgdError::Configuration(format!("invalid timeout {value:?}: {error}")))?;
     if !(Duration::from_millis(100)..=Duration::from_secs(120)).contains(&duration) {
         return Err(CgdError::Configuration(
@@ -1038,6 +1134,16 @@ mod tests {
         assert!(written.contains("api_base_url = \"https://api.example.test/\""));
         assert!(!written.to_ascii_lowercase().contains("secret"));
 
+        let mut file = read_config(&path).unwrap();
+        file.credential_ref = Some(reference.to_string());
+        file.profiles
+            .insert("other".to_owned(), ProfileConfig::default());
+        write_config(&path, &file).unwrap();
+        let before = fs::read(&path).unwrap();
+        let error = clear_effective_credential_reference(&path, "team", &reference).unwrap_err();
+        assert_eq!(error.exit_status(), crate::error::ExitStatus::Conflict);
+        assert_eq!(fs::read(&path).unwrap(), before);
+
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1048,5 +1154,58 @@ mod tests {
         }
 
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn timeouts_are_written_as_humantime_wrote_them_and_read_back() {
+        for (nanos, text) in [
+            (100_000_000, "100ms"),
+            (1_500_000_000, "1s 500ms"),
+            (90_000_000_000, "1m 30s"),
+            (120_000_000_000, "2m"),
+            (100_500_000, "100ms 500us"),
+            (119_999_999_999, "1m 59s 999ms 999us 999ns"),
+        ] {
+            let timeout = Duration::from_nanos(nanos);
+            assert_eq!(format_timeout(timeout), text);
+            assert_eq!(parse_timeout(text).unwrap(), timeout);
+        }
+    }
+
+    #[test]
+    fn timeouts_read_the_forms_humantime_read() {
+        for (text, millis) in [
+            ("1.5s", 1_500),
+            ("0.5m", 30_000),
+            ("30 s", 30_000),
+            ("1m30s", 90_000),
+            ("1 minute 30 seconds", 90_000),
+            ("2 mins", 120_000),
+            ("90secs", 90_000),
+            ("500 msec", 500),
+            ("100000µs", 100),
+            (" 1 0 . 5 sec ", 10_500),
+            ("0d 0.01h", 36_000),
+        ] {
+            assert_eq!(parse_timeout(text).unwrap(), Duration::from_millis(millis));
+        }
+    }
+
+    #[test]
+    fn refused_timeouts_say_what_to_change() {
+        for (text, reason) in [
+            ("30", "use a supported time unit, for example 1s or 100ms"),
+            ("30 x", "use a supported time unit, for example 1s or 100ms"),
+            ("1m s", r#"expected number at "s""#),
+            ("1m.30s", r#"expected number at ".30s""#),
+            ("1.5ns", "number is too large or more precise than 1ns"),
+        ] {
+            let error = parse_timeout(text).unwrap_err().to_string();
+            assert_eq!(error, format!("invalid timeout {text:?}: {reason}"));
+        }
+        for text in ["99999999ns", "120000000001ns", "1h"] {
+            let error = parse_timeout(text).unwrap_err().to_string();
+            assert_eq!(error, "timeout must be between 100ms and 120s");
+        }
     }
 }

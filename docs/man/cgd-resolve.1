@@ -4,19 +4,19 @@
 .SH NAME
 cgd\-resolve \- Resolve a name, domain, external identifier, or Coragrid company ID
 .SH SYNOPSIS
-\fBcgd resolve\fR [\fB\-\-country\fR] [\fB\-\-profile\fR] [\fB\-\-domain\fR] [\fB\-\-output\fR] [\fB\-\-identifier\fR] [\fB\-\-json\fR] [\fB\-\-limit\fR] [\fB\-\-no\-color\fR] [\fB\-\-quiet\fR] [\fB\-\-require\-unique\fR] [\fB\-v\fR|\fB\-\-verbose\fR]... [\fB\-\-timeout\fR] [\fB\-\-api\-base\-url\fR] [\fB\-\-no\-pager\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fIQUERY\fR>
+\fBcgd resolve\fR [\fB\-\-address\-country\fR] [\fB\-\-profile\fR] [\fB\-\-jurisdiction\fR] [\fB\-\-output\fR] [\fB\-\-domain\fR] [\fB\-\-json\fR] [\fB\-\-identifier\fR] [\fB\-\-no\-color\fR] [\fB\-\-limit\fR] [\fB\-\-quiet\fR] [\fB\-\-require\-unique\fR] [\fB\-v\fR|\fB\-\-verbose\fR]... [\fB\-\-timeout\fR] [\fB\-\-api\-base\-url\fR] [\fB\-\-no\-pager\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fIQUERY\fR>
 .SH DESCRIPTION
 Resolve a name, domain, external identifier, or Coragrid company ID
 .SH OPTIONS
 .TP
-\fB\-\-country\fR \fI<ISO2>\fR
-ISO 3166\-1 alpha\-2 jurisdiction hint
+\fB\-\-address\-country\fR \fI<ISO2>\fR
+Address country, ISO 3166\-1 alpha\-2
 .TP
 \fB\-\-profile\fR \fI<PROFILE>\fR
 Select a local configuration profile
 .TP
-\fB\-\-domain\fR \fI<DOMAIN>\fR
-Canonical company domain hint
+\fB\-\-jurisdiction\fR \fI<CODE>\fR
+Registration jurisdiction, ISO 3166\-1 alpha\-2 or ISO 3166\-2
 .TP
 \fB\-\-output\fR \fI<OUTPUT>\fR
 Select the output representation
@@ -35,17 +35,20 @@ jsonl
 csv
 .RE
 .TP
-\fB\-\-identifier\fR \fI<SCHEME:VALUE>\fR
-Strong external selector in scheme:value form. One is supported in alpha
+\fB\-\-domain\fR \fI<DOMAIN>\fR
+Canonical company domain hint
 .TP
 \fB\-\-json\fR
 Convenience alias for \-\-output json
 .TP
-\fB\-\-limit\fR \fI<LIMIT>\fR [default: 5]
-Maximum candidates returned
+\fB\-\-identifier\fR \fI<SCHEME:VALUE>\fR
+Strong external selector in scheme:value form. One is supported in alpha
 .TP
 \fB\-\-no\-color\fR
 Disable ANSI color output
+.TP
+\fB\-\-limit\fR \fI<LIMIT>\fR [default: 5]
+Maximum candidates returned
 .TP
 \fB\-\-quiet\fR
 Print the primary identifier only where supported

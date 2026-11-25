@@ -7,7 +7,7 @@ This reference describes the command surface in the current alpha release.
 ## `cgd`
 
 ```text
-The official Coragrid CLI. Explicit commands are deterministic and headless; stdout is data and stderr is diagnostics.
+Source-linked private-market data from Coragrid. Stdout is data and stderr is diagnostics.
 
 Usage: cgd [OPTIONS] [COMMAND]
 
@@ -16,6 +16,7 @@ Commands:
   config       Inspect effective non-secret configuration
   resolve      Resolve a name, domain, external identifier, or Coragrid company ID
   companies    Search and retrieve canonical companies
+  facts        Trace relationship and ownership facts to their evidence
   documents    Inspect rights-qualified source document metadata
   tui          Launch the interactive Coragrid terminal interface
   completions  Generate deterministic shell completions
@@ -52,7 +53,7 @@ Options:
           Disable paging of human output. Paging is currently off by default
 
   -h, --help
-          Print help (see a summary with '-h')
+          Print help
 
   -V, --version
           Print version
@@ -504,33 +505,36 @@ Arguments:
           Company name, domain, or permanent co_ identifier
 
 Options:
-      --country <ISO2>
-          ISO 3166-1 alpha-2 jurisdiction hint
+      --address-country <ISO2>
+          Address country, ISO 3166-1 alpha-2
 
       --profile <PROFILE>
           Select a local configuration profile
 
-      --domain <DOMAIN>
-          Canonical company domain hint
+      --jurisdiction <CODE>
+          Registration jurisdiction, ISO 3166-1 alpha-2 or ISO 3166-2
 
       --output <OUTPUT>
           Select the output representation
 
           [possible values: table, json, jsonl, csv]
 
-      --identifier <SCHEME:VALUE>
-          Strong external selector in scheme:value form. One is supported in alpha
+      --domain <DOMAIN>
+          Canonical company domain hint
 
       --json
           Convenience alias for --output json
+
+      --identifier <SCHEME:VALUE>
+          Strong external selector in scheme:value form. One is supported in alpha
+
+      --no-color
+          Disable ANSI color output
 
       --limit <LIMIT>
           Maximum candidates returned
 
           [default: 5]
-
-      --no-color
-          Disable ANSI color output
 
       --quiet
           Print the primary identifier only where supported
@@ -562,9 +566,12 @@ Search and retrieve canonical companies
 Usage: cgd companies [OPTIONS] <COMMAND>
 
 Commands:
-  search    Search canonical company profiles
-  get       Get one canonical company by permanent co_ identifier
-  officers  List current source-attributed officers for a canonical company
+  search             Search canonical company profiles
+  get                Get one canonical company by permanent co_ identifier
+  officers           List current source-attributed officers for a canonical company
+  ownership          List the direct holders of a canonical company
+  beneficial-owners  List the declared and computed beneficial owners of a canonical company
+  relationships      Show the unit a canonical company belongs to and its units
 
 Options:
       --profile <PROFILE>
@@ -612,50 +619,61 @@ Options:
           Select a local configuration profile
 
       --query <QUERY>
-          Semantic company thesis. Omit only when structured filters are present
+          Company thesis, or a name or registry-number prefix in structured mode. Omit only for a filter-only search without --mode
 
-      --country <ISO2>
-          ISO 3166-1 alpha-2 country filter
+      --mode <MODE>
+          Search mode: hybrid (the default), semantic or structured. An explicit --mode requires --query
+
+          [possible values: hybrid, semantic, structured]
 
       --output <OUTPUT>
           Select the output representation
 
           [possible values: table, json, jsonl, csv]
 
+      --address-country <ISO2>
+          Address country, ISO 3166-1 alpha-2
+
       --json
           Convenience alias for --output json
 
-      --status <STATUS>
-          Canonical company status filter
+      --jurisdiction <CODE>
+          Registration jurisdiction, ISO 3166-1 alpha-2 or ISO 3166-2. Requires --mode structured and --query
 
       --no-color
           Disable ANSI color output
 
-      --type <COMPANY_TYPE>
-          Canonical company type filter
-
-      --limit <LIMIT>
-          Page size, bounded by caller entitlement
-
-          [default: 25]
-
       --quiet
           Print the primary identifier only where supported
 
-      --cursor <CURSOR>
-          Opaque continuation cursor returned by Coragrid
+      --status <STATUS>
+          Company status category filter: active, inactive or unknown (repeatable)
+
+      --type <COMPANY_TYPE>
+          Canonical company type filter
 
   -v, --verbose...
           Increase diagnostic detail without exposing credentials or response bodies
 
-      --all
-          Follow all pages up to --max-results
+      --limit <LIMIT>
+          Page size, bounded by caller entitlement
+
+          [default: 50]
 
       --timeout <TIMEOUT>
           Bound the complete request, such as 500ms, 10s, or 2m
 
       --api-base-url <URL>
           Override the API endpoint. Remote endpoints must use HTTPS
+
+      --cursor <CURSOR>
+          Opaque continuation cursor returned by Coragrid
+
+      --all
+          Follow all pages up to --max-results
+
+      --no-pager
+          Disable paging of human output. Paging is currently off by default
 
       --max-results <N>
           Required safety bound when --all is used
@@ -664,9 +682,6 @@ Options:
           Financial field used for a structured range. Currently revenue
 
           [possible values: revenue]
-
-      --no-pager
-          Disable paging of human output. Paging is currently off by default
 
       --financial-period <FINANCIAL_PERIOD>
           Fiscal period in FYYYYY form, for example FY2025
@@ -783,6 +798,251 @@ Options:
 
   -h, --help
           Print help
+```
+
+## `cgd companies ownership`
+
+```text
+List the direct holders of a canonical company.
+
+One row per register holder row: interests toward a person or a registered unit, then holder statements that attached to no unit, served as written. Requires companies:read with ownership:read, or with ownership:corporate, which withholds the natural-person rows and counts them.
+
+Usage: cgd companies ownership [OPTIONS] <COMPANY_ID>
+
+Arguments:
+  <COMPANY_ID>
+          Permanent Coragrid company ID
+
+Options:
+      --limit <LIMIT>
+          Maximum holder rows to return
+
+          [default: 100]
+
+      --profile <PROFILE>
+          Select a local configuration profile
+
+      --output <OUTPUT>
+          Select the output representation
+
+          [possible values: table, json, jsonl, csv]
+
+      --json
+          Convenience alias for --output json
+
+      --no-color
+          Disable ANSI color output
+
+      --quiet
+          Print the primary identifier only where supported
+
+  -v, --verbose...
+          Increase diagnostic detail without exposing credentials or response bodies
+
+      --timeout <TIMEOUT>
+          Bound the complete request, such as 500ms, 10s, or 2m
+
+      --api-base-url <URL>
+          Override the API endpoint. Remote endpoints must use HTTPS
+
+      --no-pager
+          Disable paging of human output. Paging is currently off by default
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## `cgd companies beneficial-owners`
+
+```text
+List the declared and computed beneficial owners of a canonical company.
+
+Requires companies:read and ownership:read.
+
+Usage: cgd companies beneficial-owners [OPTIONS] <COMPANY_ID>
+
+Arguments:
+  <COMPANY_ID>
+          Permanent Coragrid company ID
+
+Options:
+      --limit <LIMIT>
+          Maximum beneficial-owner rows to return
+
+          [default: 100]
+
+      --profile <PROFILE>
+          Select a local configuration profile
+
+      --output <OUTPUT>
+          Select the output representation
+
+          [possible values: table, json, jsonl, csv]
+
+      --json
+          Convenience alias for --output json
+
+      --no-color
+          Disable ANSI color output
+
+      --quiet
+          Print the primary identifier only where supported
+
+  -v, --verbose...
+          Increase diagnostic detail without exposing credentials or response bodies
+
+      --timeout <TIMEOUT>
+          Bound the complete request, such as 500ms, 10s, or 2m
+
+      --api-base-url <URL>
+          Override the API endpoint. Remote endpoints must use HTTPS
+
+      --no-pager
+          Disable paging of human output. Paging is currently off by default
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## `cgd companies relationships`
+
+```text
+Show the unit a canonical company belongs to and its units
+
+Usage: cgd companies relationships [OPTIONS] <COMPANY_ID>
+
+Arguments:
+  <COMPANY_ID>
+          Permanent Coragrid company ID
+
+Options:
+      --limit <LIMIT>
+          Maximum units to return
+
+          [default: 100]
+
+      --profile <PROFILE>
+          Select a local configuration profile
+
+      --output <OUTPUT>
+          Select the output representation
+
+          [possible values: table, json, jsonl, csv]
+
+      --json
+          Convenience alias for --output json
+
+      --no-color
+          Disable ANSI color output
+
+      --quiet
+          Print the primary identifier only where supported
+
+  -v, --verbose...
+          Increase diagnostic detail without exposing credentials or response bodies
+
+      --timeout <TIMEOUT>
+          Bound the complete request, such as 500ms, 10s, or 2m
+
+      --api-base-url <URL>
+          Override the API endpoint. Remote endpoints must use HTTPS
+
+      --no-pager
+          Disable paging of human output. Paging is currently off by default
+
+  -h, --help
+          Print help
+```
+
+## `cgd facts`
+
+```text
+Trace relationship and ownership facts to their evidence
+
+Usage: cgd facts [OPTIONS] <COMMAND>
+
+Commands:
+  get  Get one fact by permanent fact_ identifier
+
+Options:
+      --profile <PROFILE>
+          Select a local configuration profile
+
+      --output <OUTPUT>
+          Select the output representation
+
+          [possible values: table, json, jsonl, csv]
+
+      --json
+          Convenience alias for --output json
+
+      --no-color
+          Disable ANSI color output
+
+      --quiet
+          Print the primary identifier only where supported
+
+  -v, --verbose...
+          Increase diagnostic detail without exposing credentials or response bodies
+
+      --timeout <TIMEOUT>
+          Bound the complete request, such as 500ms, 10s, or 2m
+
+      --api-base-url <URL>
+          Override the API endpoint. Remote endpoints must use HTTPS
+
+      --no-pager
+          Disable paging of human output. Paging is currently off by default
+
+  -h, --help
+          Print help
+```
+
+## `cgd facts get`
+
+```text
+Get one fact by permanent fact_ identifier.
+
+The fact's identity and lifecycle and, while it is visible, its assertion: status, value, binding and statement as written, events and evidence. A restricted, split or tombstoned fact is its identity alone. Requires facts:read and companies:read, and ownership:read for an ownership fact; a fact the credential may not read answers as an unknown ID.
+
+Usage: cgd facts get [OPTIONS] <FACT_ID>
+
+Arguments:
+  <FACT_ID>
+          Permanent Coragrid fact ID
+
+Options:
+      --profile <PROFILE>
+          Select a local configuration profile
+
+      --output <OUTPUT>
+          Select the output representation
+
+          [possible values: table, json, jsonl, csv]
+
+      --json
+          Convenience alias for --output json
+
+      --no-color
+          Disable ANSI color output
+
+      --quiet
+          Print the primary identifier only where supported
+
+  -v, --verbose...
+          Increase diagnostic detail without exposing credentials or response bodies
+
+      --timeout <TIMEOUT>
+          Bound the complete request, such as 500ms, 10s, or 2m
+
+      --api-base-url <URL>
+          Override the API endpoint. Remote endpoints must use HTTPS
+
+      --no-pager
+          Disable paging of human output. Paging is currently off by default
+
+  -h, --help
+          Print help (see a summary with '-h')
 ```
 
 ## `cgd documents`

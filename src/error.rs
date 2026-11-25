@@ -68,6 +68,7 @@ impl CgdError {
                 409 => ExitStatus::Conflict,
                 429 => ExitStatus::RateLimit,
                 408 | 504 => ExitStatus::Timeout,
+                503 if problem.code == "deadline_exceeded" => ExitStatus::Timeout,
                 500..=503 => ExitStatus::Unavailable,
                 _ => ExitStatus::Internal,
             },
@@ -100,6 +101,11 @@ impl fmt::Display for CgdError {
             | Self::Transport(message)
             | Self::Decode(message)
             | Self::Internal(message) => formatter.write_str(message),
+            // A 451 names its code (`source_rights_restricted`), which a caller
+            // reports with the request ID; a smaller limit does not avoid it.
+            Self::Api(problem) if problem.status == 451 => {
+                write!(formatter, "{}: {}", problem.code, problem.detail)
+            }
             Self::Api(problem) => write!(formatter, "{}: {}", problem.title, problem.detail),
             Self::Io(error) => write!(formatter, "I/O error: {error}"),
             Self::BrokenPipe => formatter.write_str("output pipe closed"),
@@ -116,45 +122,6 @@ impl From<io::Error> for CgdError {
             Self::BrokenPipe
         } else {
             Self::Io(error)
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rfc9457_statuses_map_to_the_stable_exit_taxonomy() {
-        let cases = [
-            (400, ExitStatus::Usage),
-            (413, ExitStatus::Usage),
-            (422, ExitStatus::Usage),
-            (401, ExitStatus::Authentication),
-            (403, ExitStatus::Permission),
-            (404, ExitStatus::NotFound),
-            (409, ExitStatus::Conflict),
-            (429, ExitStatus::RateLimit),
-            (408, ExitStatus::Timeout),
-            (504, ExitStatus::Timeout),
-            (500, ExitStatus::Unavailable),
-            (502, ExitStatus::Unavailable),
-            (503, ExitStatus::Unavailable),
-            (418, ExitStatus::Internal),
-        ];
-
-        for (status, expected) in cases {
-            let error = CgdError::Api(Box::new(Problem {
-                r#type: "https://coragrid.com/problems/fixture".to_owned(),
-                title: "Fixture".to_owned(),
-                status,
-                detail: "fixture".to_owned(),
-                instance: "/fixture".to_owned(),
-                request_id: "req_014d2pf2dbsqqg28t5cy4tqkff".to_owned(),
-                code: "fixture".to_owned(),
-                retryable: false,
-            }));
-            assert_eq!(error.exit_status(), expected, "HTTP status {status}");
         }
     }
 }

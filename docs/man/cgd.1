@@ -1,12 +1,12 @@
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
-.TH cgd 1  "cgd 0.1.0-alpha.2"
+.TH cgd 1  "cgd 0.3.1"
 .SH NAME
-cgd \- Source\-linked private\-market data from Coragrid
+cgd \- Source\-linked private\-market data from Coragrid. Stdout is data and stderr is diagnostics.
 .SH SYNOPSIS
 \fBcgd\fR [\fB\-\-profile\fR] [\fB\-\-output\fR] [\fB\-\-json\fR] [\fB\-\-no\-color\fR] [\fB\-\-quiet\fR] [\fB\-v\fR|\fB\-\-verbose\fR]... [\fB\-\-timeout\fR] [\fB\-\-api\-base\-url\fR] [\fB\-\-no\-pager\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fB\-V\fR|\fB\-\-version\fR] [\fIsubcommands\fR]
 .SH DESCRIPTION
-The official Coragrid CLI. Explicit commands are deterministic and headless; stdout is data and stderr is diagnostics.
+Source\-linked private\-market data from Coragrid. Stdout is data and stderr is diagnostics.
 .SH OPTIONS
 .TP
 \fB\-\-profile\fR \fI<PROFILE>\fR
@@ -51,7 +51,7 @@ Override the API endpoint. Remote endpoints must use HTTPS
 Disable paging of human output. Paging is currently off by default
 .TP
 \fB\-h\fR, \fB\-\-help\fR
-Print help (see a summary with \*(Aq\-h\*(Aq)
+Print help
 .TP
 \fB\-V\fR, \fB\-\-version\fR
 Print version
@@ -69,6 +69,9 @@ Resolve a name, domain, external identifier, or Coragrid company ID
 cgd\-companies(1)
 Search and retrieve canonical companies
 .TP
+cgd\-facts(1)
+Trace relationship and ownership facts to their evidence
+.TP
 cgd\-documents(1)
 Inspect rights\-qualified source document metadata
 .TP
@@ -81,4 +84,4 @@ Generate deterministic shell completions
 cgd\-version(1)
 Print detailed client version information
 .SH VERSION
-v0.1.0\-alpha.2
+v0.3.1

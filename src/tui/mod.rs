@@ -25,10 +25,13 @@ use crate::config::EffectiveConfig;
 use crate::error::CgdError;
 use crate::signals::{TuiSignal, TuiSignals};
 
+pub(crate) const DEFAULT_TUI_SEARCH_PAGE_SIZE: u16 = 50;
+
 #[derive(Debug, Clone, Copy)]
 pub struct TuiOptions {
     pub mouse: bool,
     pub theme: ThemeArg,
+    pub search_page_size: u16,
 }
 
 pub fn is_suitable(cli: &Cli) -> bool {
@@ -51,7 +54,15 @@ pub async fn run(config: EffectiveConfig, options: TuiOptions) -> Result<(), Cgd
     let _panic_restore = PanicRestoreGuard::install(options.mouse);
     let mut terminal = TerminalSession::enter(options.mouse)?;
     let theme = Theme::from_argument(options.theme);
-    run_loop(&mut terminal, client, config, theme, &mut signals).await
+    run_loop(
+        &mut terminal,
+        client,
+        config,
+        theme,
+        options.search_page_size,
+        &mut signals,
+    )
+    .await
 }
 
 async fn run_loop(
@@ -59,14 +70,17 @@ async fn run_loop(
     client: CoragridClient,
     config: EffectiveConfig,
     theme: Theme,
+    search_page_size: u16,
     signals: &mut TuiSignals,
 ) -> Result<(), CgdError> {
-    let mut app = App::new(&config.warnings);
+    let mut app = App::new(&config.warnings, search_page_size);
     let mut events = EventStream::new();
     let (effect_sender, mut effect_receiver) = mpsc::channel::<EffectResult>(8);
     let mut active_effect: Option<JoinHandle<()>> = None;
     let mut ticks = time::interval(Duration::from_millis(250));
     ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let caller_lookup = app.start_caller_lookup(false);
+    handle_action(caller_lookup, &client, &effect_sender, &mut active_effect);
 
     loop {
         terminal
@@ -110,8 +124,7 @@ async fn run_loop(
                 }
             }
             Some(result) = effect_receiver.recv() => {
-                active_effect = None;
-                app.apply(result);
+                handle_effect_result(&mut app, &mut active_effect, result);
             }
             _ = ticks.tick() => app.tick(),
             signal = signals.recv() => {
@@ -126,8 +139,7 @@ async fn run_loop(
                 match (signal, active_effect.take()) {
                     (TuiSignal::Interrupt, Some(task)) => {
                         task.abort();
-                        app.loading = false;
-                        app.notice = Some("request cancelled".to_owned());
+                        app.cancel_active_request();
                     }
                     (_, task) => {
                         if let Some(task) = task {
@@ -143,6 +155,17 @@ async fn run_loop(
         task.abort();
     }
     Ok(())
+}
+
+fn handle_effect_result(
+    app: &mut App,
+    active_effect: &mut Option<JoinHandle<()>>,
+    result: EffectResult,
+) {
+    if result.generation() == app.generation {
+        *active_effect = None;
+    }
+    app.apply(result);
 }
 
 #[cfg(unix)]
@@ -187,5 +210,28 @@ mod tests {
     fn machine_output_prevents_automatic_tui_entry() {
         let cli = Cli::try_parse_from(["cgd", "--output", "json"]).unwrap();
         assert!(!is_suitable(&cli));
+    }
+
+    #[tokio::test]
+    async fn stale_result_keeps_the_newer_effect_abortable() {
+        let mut app = App::new(&[], DEFAULT_TUI_SEARCH_PAGE_SIZE);
+        app.generation = 2;
+        let mut active_effect = Some(tokio::spawn(std::future::pending::<()>()));
+
+        handle_effect_result(
+            &mut app,
+            &mut active_effect,
+            EffectResult::Search {
+                generation: 1,
+                response: Err(crate::tui::effect::UiFailure {
+                    message: "stale".to_owned(),
+                    request_id: None,
+                    permission_denied: false,
+                }),
+            },
+        );
+
+        assert!(active_effect.is_some());
+        active_effect.take().unwrap().abort();
     }
 }

@@ -1,0 +1,237 @@
+name: Release
+
+# Publishes the crates.io package of a release tag vX.Y.Z. A tag push starts
+# it; to recover a missing run, dispatch it at the tag:
+#   gh workflow run release.yml -R coragrid/cgd --ref vX.Y.Z
+# `preflight` builds and verifies the package and shows its checksum. The
+# owner approves `crates-io` after a successful Public qualification run on
+# the same commit; it uploads only the package with that checksum.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  # The Cargo that packages, compares and uploads.
+  RUST_TOOLCHAIN: "1.98.1"
+
+jobs:
+  preflight:
+    name: Package preflight
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      version: ${{ steps.tag.outputs.version }}
+      commit: ${{ steps.tag.outputs.commit }}
+      tag-object: ${{ steps.tag.outputs.tag_object }}
+      checksum: ${{ steps.package.outputs.checksum }}
+    steps:
+      - name: Check the event
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          DELETED: ${{ github.event.deleted }}
+        run: |
+          set -euo pipefail
+          id='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
+          pattern="^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-${id}(\.${id})*)?$"
+          [[ ${EVENT_NAME} == push || ${EVENT_NAME} == workflow_dispatch ]] ||
+            { echo "::error::unexpected event ${EVENT_NAME}"; exit 1; }
+          [[ ${GITHUB_REF} == refs/tags/* && ${GITHUB_REF#refs/tags/} =~ ${pattern} ]] ||
+            { echo "::error::run this workflow at a vX.Y.Z tag, not ${GITHUB_REF}"; exit 1; }
+          [[ ${DELETED} != true ]] || { echo "::error::the tag was deleted"; exit 1; }
+
+      - name: Check out the event commit
+        # actions/checkout v7.0.0
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify the tag and its commit
+        id: tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF#refs/tags/}"
+          version="${tag#v}"
+          commit="$(git rev-parse "${GITHUB_SHA}^{commit}")"
+          fail() { echo "::error::$*"; exit 1; }
+          [[ $(git rev-parse HEAD) == "${commit}" ]] || fail "the checkout is not the event commit"
+          [[ $(git cat-file -t "refs/tags/${tag}") == tag ]] || fail "${tag} is not an annotated tag"
+          tag_object="$(git rev-parse "refs/tags/${tag}")"
+          headers="$(git cat-file tag "${tag_object}" | sed '/^$/q')"
+          [[ $(sed -n 's/^type //p' <<<"${headers}") == commit &&
+            $(sed -n 's/^object //p' <<<"${headers}") == "${commit}" &&
+            $(sed -n 's/^tag //p' <<<"${headers}") == "${tag}" ]] ||
+            fail "${tag} does not point directly to ${commit}"
+          git merge-base --is-ancestor "${commit}" refs/remotes/origin/main ||
+            fail "${commit} is not on main"
+          git cat-file -e refs/remotes/origin/main:.github/workflows/release.yml ||
+            fail "main has no release workflow"
+          manifest="$(cargo metadata --locked --no-deps --format-version 1 |
+            python3 -c 'import json, sys; print(json.load(sys.stdin)["packages"][0]["version"])')"
+          [[ ${manifest} == "${version}" ]] || fail "Cargo.toml says ${manifest}, the tag ${version}"
+          {
+            echo "version=${version}"
+            echo "commit=${commit}"
+            echo "tag_object=${tag_object}"
+          } >>"${GITHUB_OUTPUT}"
+
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal
+
+      - name: Build and verify the package
+        id: package
+        shell: bash
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+          COMMIT: ${{ steps.tag.outputs.commit }}
+          TAG_OBJECT: ${{ steps.tag.outputs.tag_object }}
+        run: |
+          set -euo pipefail
+          cargo +"${RUST_TOOLCHAIN}" package --locked
+          crate="target/package/cgd-${VERSION}.crate"
+          tar -xzOf "${crate}" "cgd-${VERSION}/.cargo_vcs_info.json" | COMMIT="${COMMIT}" python3 -c '
+          import json, os, sys
+          info = json.load(sys.stdin)
+          if info != {"git": {"sha1": os.environ["COMMIT"]}, "path_in_vcs": ""}:
+              sys.exit(f"unexpected .cargo_vcs_info.json: {info}")
+          '
+          checksum="$(sha256sum "${crate}" | cut -d ' ' -f 1)"
+          echo "checksum=${checksum}" >>"${GITHUB_OUTPUT}"
+          {
+            echo "## cgd ${VERSION}"
+            echo
+            echo "- Commit: \`${COMMIT}\`"
+            echo "- Tag object: \`${TAG_OBJECT}\`"
+            echo "- Package SHA-256: \`${checksum}\`"
+            echo "- Cargo: \`$(cargo +"${RUST_TOOLCHAIN}" --version)\`"
+            echo
+            echo '```'
+            tar -tzf "${crate}" | sed "s#^cgd-${VERSION}/##" | LC_ALL=C sort
+            echo '```'
+          } >>"${GITHUB_STEP_SUMMARY}"
+
+  crates-io:
+    name: Publish to crates.io
+    needs: preflight
+    # crates.io receives only the versions the owner approved for it, so far
+    # 0.3.1; another version needs that decision and a reviewed change here.
+    if: >-
+      ${{ github.repository == 'coragrid/cgd'
+      && startsWith(github.ref, 'refs/tags/v')
+      && (github.event_name == 'workflow_dispatch'
+      || (github.event_name == 'push' && !github.event.deleted))
+      && needs.preflight.outputs.version == '0.3.1' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      VERSION: ${{ needs.preflight.outputs.version }}
+      COMMIT: ${{ needs.preflight.outputs.commit }}
+      TAG_OBJECT: ${{ needs.preflight.outputs.tag-object }}
+      CHECKSUM: ${{ needs.preflight.outputs.checksum }}
+    steps:
+      - name: Check out the approved commit
+        # actions/checkout v7.0.0
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          ref: ${{ needs.preflight.outputs.commit }}
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal
+
+      - name: Repackage and compare with the approved checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +"${RUST_TOOLCHAIN}" package --locked --no-verify
+          actual="$(sha256sum "target/package/cgd-${VERSION}.crate" | cut -d ' ' -f 1)"
+          [[ ${actual} == "${CHECKSUM}" ]] ||
+            { echo "::error::package SHA-256 ${actual}, approved ${CHECKSUM}"; exit 1; }
+
+      - name: Look for the version on crates.io
+        id: registry
+        shell: bash
+        run: |
+          set -euo pipefail
+          status="$(curl --silent --show-error --output "${RUNNER_TEMP}/version.json" \
+            --write-out '%{http_code}' --user-agent 'cgd release workflow (github.com/coragrid/cgd)' \
+            "https://crates.io/api/v1/crates/cgd/${VERSION}")"
+          case "${status}" in
+            404) echo "published=false" >>"${GITHUB_OUTPUT}" ;;
+            200)
+              found="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["version"]["checksum"])' \
+                "${RUNNER_TEMP}/version.json")"
+              [[ ${found} == "${CHECKSUM}" ]] ||
+                { echo "::error::crates.io has cgd ${VERSION} with SHA-256 ${found}"; exit 1; }
+              echo "published=true" >>"${GITHUB_OUTPUT}"
+              ;;
+            *) echo "::error::crates.io answered HTTP ${status}"; exit 1 ;;
+          esac
+
+      - name: Exchange the OIDC token for a crates.io token
+        if: ${{ steps.registry.outputs.published == 'false' }}
+        id: auth
+        # rust-lang/crates-io-auth-action v1.0.6
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9
+
+      # For both registry outcomes: a retry after an upload still fails when
+      # the tag is no longer the approved one. Immediately before an upload.
+      - name: Reread the tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="v${VERSION}"
+          git fetch --quiet --no-tags --force origin "+refs/tags/${tag}:refs/tags/${tag}"
+          [[ $(git rev-parse "refs/tags/${tag}") == "${TAG_OBJECT}" &&
+            $(git cat-file tag "${TAG_OBJECT}" | sed -n '/^$/q;s/^object //p') == "${COMMIT}" ]] ||
+            { echo "::error::${tag} is no longer the approved tag object ${TAG_OBJECT}"; exit 1; }
+
+      # The provider answers Cargo's preparatory read and the upload of only this
+      # crate, version and archive checksum; no other credential source is configured.
+      - name: Publish to crates.io
+        if: ${{ steps.registry.outputs.published == 'false' }}
+        shell: bash
+        env:
+          CGD_CRATES_IO_TOKEN: ${{ steps.auth.outputs.token }}
+          CGD_APPROVED_VERSION: ${{ needs.preflight.outputs.version }}
+          CGD_APPROVED_CHECKSUM: ${{ needs.preflight.outputs.checksum }}
+        run: |
+          set -euo pipefail
+          install -m 0755 .github/cargo-credential.py "${RUNNER_TEMP}/cargo-credential"
+          CARGO_REGISTRY_CREDENTIAL_PROVIDER="${RUNNER_TEMP}/cargo-credential" \
+            cargo +"${RUST_TOOLCHAIN}" publish --locked --no-verify --registry crates-io
+
+      - name: Verify the registry checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            found="$(curl --silent --fail --user-agent 'cgd release workflow (github.com/coragrid/cgd)' \
+              "https://crates.io/api/v1/crates/cgd/${VERSION}" |
+              python3 -c 'import json, sys; print(json.load(sys.stdin)["version"]["checksum"])' || true)"
+            if [[ ${found} == "${CHECKSUM}" ]]; then
+              echo "crates.io serves cgd ${VERSION} with SHA-256 ${CHECKSUM}"
+              exit 0
+            fi
+            sleep $((attempt * 15))
+          done
+          echo "::error::crates.io does not serve cgd ${VERSION} with SHA-256 ${CHECKSUM}"
+          exit 1

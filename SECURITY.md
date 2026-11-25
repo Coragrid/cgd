@@ -9,16 +9,16 @@ disclosure.
 ## Supported releases
 
 `cgd` is currently an early alpha. Security fixes are provided on a
-best-effort basis for the latest published alpha release.
+best-effort basis for the latest published release.
 
 | Release | Security support |
 | --- | --- |
-| Latest published `0.1.0-alpha.*` release | Best-effort security fixes |
-| Older alpha releases | Upgrade to the latest alpha |
+| Latest published `0.3.x` release | Best-effort security fixes |
+| Older releases | Upgrade to the latest release |
 | Untagged source snapshots | Not supported as releases |
 
-Security fixes may require upgrading to a newer alpha version. This table will
-be replaced with an explicit supported-version matrix before a stable release.
+Security fixes may require upgrading to a newer version. This table will be
+replaced with an explicit supported-version matrix before a stable release.
 
 ## Report a vulnerability privately
 

@@ -6,20 +6,25 @@ use serde_json::{json, Value};
 
 use crate::cli::{
     AuthSubcommand, Cli, Command, CompaniesSubcommand, ConfigKey, ConfigSubcommand,
-    DocumentsSubcommand, FinancialFieldArg, ReportingScopeArg, ResolveArgs,
+    DocumentsSubcommand, FactsSubcommand, FinancialFieldArg, ReportingScopeArg, ResolveArgs,
+    SearchModeArg,
 };
 use crate::client::{
     CompanyFilters, CompanyId, CompanyInclude, CompanyPage, CoragridClient, DocumentId,
-    ExternalIdentifierSelector, FinancialField, FinancialRange, ReportingScope,
-    ResolveCompanyRequest, SearchCompaniesRequest,
+    ExternalIdentifierSelector, FactId, FinancialField, FinancialRange, ReportingScope,
+    ResolveCompanyRequest, SearchCompaniesRequest, SearchMode,
 };
 use crate::config::{
-    clear_effective_credential_reference, list_profiles, set_profile_credential_reference,
-    set_profile_value, use_profile, Credential, CredentialKind, CredentialSource, EffectiveConfig,
+    clear_effective_credential_reference, format_timeout, list_profiles,
+    set_profile_credential_reference, set_profile_value, use_profile, Credential, CredentialKind,
+    CredentialSource, EffectiveConfig,
 };
 use crate::credential_store::{CredentialReference, CredentialStore, OsCredentialStore};
 use crate::error::{CgdError, ExitStatus};
-use crate::output::Renderer;
+use crate::output::{escape_terminal_controls, Renderer};
+
+/// The largest `--limit` the company list routes accept.
+const MAX_LIST_LIMIT: u16 = 200;
 
 pub async fn execute<W: Write, E: Write>(
     cli: &Cli,
@@ -29,7 +34,7 @@ pub async fn execute<W: Write, E: Write>(
     stderr: &mut E,
 ) -> Result<ExitStatus, CgdError> {
     for warning in &config.warnings {
-        writeln!(stderr, "warning: {warning}")?;
+        writeln!(stderr, "warning: {}", escape_terminal_controls(warning))?;
     }
 
     match command {
@@ -107,15 +112,87 @@ pub async fn execute<W: Write, E: Write>(
                     write_request_diagnostic(stderr, cli.verbose, response.request_id.as_deref())?;
                     Ok(ExitStatus::Success)
                 }
+                CompaniesSubcommand::Ownership(arguments) => {
+                    let company_id = CompanyId::from_str(&arguments.company_id)
+                        .map_err(|message| CgdError::Usage(message.to_owned()))?;
+                    let response = client
+                        .get_company_ownership(&company_id, arguments.limit)
+                        .await?;
+                    let page = &response.value;
+                    let mut renderer = Renderer::new(stdout, config.output, cli.quiet)
+                        .on_terminal(std::io::stdout().is_terminal());
+                    renderer.company_ownership(page, &response.raw)?;
+                    write_more_notice(stderr, page.has_more, "holder rows", arguments.limit)?;
+                    if let Some(withheld) = page.withheld_natural_persons {
+                        // Exact only while nothing was cut.
+                        let count = if page.has_more {
+                            format!("at least {withheld}")
+                        } else {
+                            withheld.to_string()
+                        };
+                        writeln!(
+                            stderr,
+                            "notice: natural-person holder rows withheld: {count} (the credential holds ownership:corporate, not ownership:read)"
+                        )?;
+                    }
+                    write_request_diagnostic(stderr, cli.verbose, response.request_id.as_deref())?;
+                    Ok(ExitStatus::Success)
+                }
+                CompaniesSubcommand::BeneficialOwners(arguments) => {
+                    let company_id = CompanyId::from_str(&arguments.company_id)
+                        .map_err(|message| CgdError::Usage(message.to_owned()))?;
+                    let response = client
+                        .get_company_beneficial_owners(&company_id, arguments.limit)
+                        .await?;
+                    let mut renderer = Renderer::new(stdout, config.output, cli.quiet)
+                        .on_terminal(std::io::stdout().is_terminal());
+                    renderer.company_beneficial_owners(&response.value, &response.raw)?;
+                    write_more_notice(
+                        stderr,
+                        response.value.has_more,
+                        "beneficial-owner rows",
+                        arguments.limit,
+                    )?;
+                    write_request_diagnostic(stderr, cli.verbose, response.request_id.as_deref())?;
+                    Ok(ExitStatus::Success)
+                }
+                CompaniesSubcommand::Relationships(arguments) => {
+                    let company_id = CompanyId::from_str(&arguments.company_id)
+                        .map_err(|message| CgdError::Usage(message.to_owned()))?;
+                    let response = client
+                        .get_company_relationships(&company_id, arguments.limit)
+                        .await?;
+                    let mut renderer = Renderer::new(stdout, config.output, cli.quiet)
+                        .on_terminal(std::io::stdout().is_terminal());
+                    renderer.company_relationships(&response.value, &response.raw)?;
+                    write_more_notice(stderr, response.value.has_more, "units", arguments.limit)?;
+                    write_request_diagnostic(stderr, cli.verbose, response.request_id.as_deref())?;
+                    Ok(ExitStatus::Success)
+                }
                 CompaniesSubcommand::Search(arguments) => {
                     let (page, raw, request_ids) = search_companies(&client, arguments).await?;
                     let mut renderer = Renderer::new(stdout, config.output, cli.quiet);
                     renderer.company_page(&page, &raw)?;
                     if cli.verbose > 0 {
                         for request_id in request_ids {
-                            writeln!(stderr, "request: {request_id}")?;
+                            write_request_diagnostic(stderr, cli.verbose, Some(&request_id))?;
                         }
                     }
+                    Ok(ExitStatus::Success)
+                }
+            }
+        }
+        Command::Facts(command) => {
+            let client = CoragridClient::new(config)?;
+            match &command.command {
+                FactsSubcommand::Get(arguments) => {
+                    let fact_id = FactId::from_str(&arguments.fact_id)
+                        .map_err(|message| CgdError::Usage(message.to_owned()))?;
+                    let response = client.get_fact(&fact_id).await?;
+                    let mut renderer = Renderer::new(stdout, config.output, cli.quiet)
+                        .on_terminal(std::io::stdout().is_terminal());
+                    renderer.fact(&response.value.data, &response.raw)?;
+                    write_request_diagnostic(stderr, cli.verbose, response.request_id.as_deref())?;
                     Ok(ExitStatus::Success)
                 }
             }
@@ -294,10 +371,7 @@ fn render_config_value<W: Write>(
             config.workspace.clone().unwrap_or_else(|| "n/a".to_owned()),
         ),
         ConfigKey::Output => ("output", config.output.to_string()),
-        ConfigKey::Timeout => (
-            "timeout",
-            humantime::format_duration(config.timeout).to_string(),
-        ),
+        ConfigKey::Timeout => ("timeout", format_timeout(config.timeout)),
         ConfigKey::NoColor => ("no_color", config.no_color.to_string()),
         ConfigKey::CredentialSource => (
             "credential_source",
@@ -332,10 +406,15 @@ fn resolve_request(arguments: &ResolveArgs) -> Result<ResolveCompanyRequest, Cgd
             "resolve limit must be between 1 and 25".to_owned(),
         ));
     }
-    let jurisdiction = arguments
-        .country
+    let address_country = arguments
+        .address_country
         .as_deref()
-        .map(normalize_country)
+        .map(normalize_address_country)
+        .transpose()?;
+    let jurisdiction = arguments
+        .jurisdiction
+        .as_deref()
+        .map(normalize_jurisdiction)
         .transpose()?;
     let domain = arguments
         .domain
@@ -346,7 +425,11 @@ fn resolve_request(arguments: &ResolveArgs) -> Result<ResolveCompanyRequest, Cgd
     if query.starts_with("co_") {
         let company_id =
             CompanyId::from_str(query).map_err(|message| CgdError::Usage(message.to_owned()))?;
-        if jurisdiction.is_some() || domain.is_some() || !arguments.identifier.is_empty() {
+        if address_country.is_some()
+            || jurisdiction.is_some()
+            || domain.is_some()
+            || !arguments.identifier.is_empty()
+        {
             return Err(CgdError::Usage(
                 "a permanent co_ ID cannot be combined with other resolve selectors".to_owned(),
             ));
@@ -355,6 +438,7 @@ fn resolve_request(arguments: &ResolveArgs) -> Result<ResolveCompanyRequest, Cgd
             id: Some(company_id.to_string()),
             name: None,
             domain: None,
+            address_country: None,
             jurisdiction: None,
             identifiers: Vec::new(),
             limit: arguments.limit,
@@ -363,14 +447,13 @@ fn resolve_request(arguments: &ResolveArgs) -> Result<ResolveCompanyRequest, Cgd
 
     if arguments.identifier.len() > 1 {
         return Err(CgdError::Usage(
-            "the company-only alpha accepts one strong external identifier per resolve request"
-                .to_owned(),
+            "resolve accepts one strong external identifier per request".to_owned(),
         ));
     }
     if let Some(identifier) = arguments.identifier.first() {
-        if jurisdiction.is_some() || domain.is_some() {
+        if address_country.is_some() || jurisdiction.is_some() || domain.is_some() {
             return Err(CgdError::Usage(
-                "an external identifier cannot yet be intersected with country or domain"
+                "an external identifier cannot be combined with address country, jurisdiction or domain"
                     .to_owned(),
             ));
         }
@@ -385,17 +468,23 @@ fn resolve_request(arguments: &ResolveArgs) -> Result<ResolveCompanyRequest, Cgd
             id: None,
             name: None,
             domain: None,
+            address_country: None,
             jurisdiction: None,
             identifiers: vec![selector],
             limit: arguments.limit,
         });
     }
 
-    if domain.is_none() && jurisdiction.is_none() && looks_like_domain(query) {
+    if domain.is_none()
+        && address_country.is_none()
+        && jurisdiction.is_none()
+        && looks_like_domain(query)
+    {
         return Ok(ResolveCompanyRequest {
             id: None,
             name: None,
             domain: Some(normalize_domain(query)?),
+            address_country: None,
             jurisdiction: None,
             identifiers: Vec::new(),
             limit: arguments.limit,
@@ -406,6 +495,7 @@ fn resolve_request(arguments: &ResolveArgs) -> Result<ResolveCompanyRequest, Cgd
         id: None,
         name: Some(query.to_owned()),
         domain,
+        address_country,
         jurisdiction,
         identifiers: Vec::new(),
         limit: arguments.limit,
@@ -454,7 +544,7 @@ async fn search_companies(
         ));
     }
     if query.is_none()
-        && filters.countries.is_empty()
+        && filters.address_countries.is_empty()
         && filters.company_status.is_empty()
         && filters.company_types.is_empty()
         && filters.financial.is_none()
@@ -491,14 +581,27 @@ async fn search_companies(
         include: vec![CompanyInclude::Profile],
         cursor: arguments.cursor.clone(),
         limit: arguments.limit.min(maximum as u16),
+        mode: arguments.mode.map(|mode| match mode {
+            SearchModeArg::Hybrid => SearchMode::Hybrid,
+            SearchModeArg::Semantic => SearchMode::Semantic,
+            SearchModeArg::Structured => SearchMode::Structured,
+        }),
     };
     let mut data = Vec::new();
     let mut raw_data = Vec::new();
     let mut request_ids = Vec::new();
     let mut seen_cursors = BTreeSet::new();
     let mut first_raw = None;
+    let page_limit = maximum.saturating_add(1);
+    let mut page_count = 0;
 
     let next_cursor = loop {
+        if arguments.all && page_count >= page_limit {
+            return Err(CgdError::Decode(format!(
+                "API pagination exceeded the {page_limit}-page safety limit"
+            )));
+        }
+        page_count += 1;
         let response = client.search(&request).await?;
         if let Some(request_id) = response.request_id {
             request_ids.push(request_id);
@@ -520,12 +623,17 @@ async fn search_companies(
         }
         let remaining = maximum.saturating_sub(data.len());
         let take = remaining.min(response.value.data.len());
+        let page_was_truncated = take < response.value.data.len();
         data.extend(response.value.data.into_iter().take(take));
         raw_data.extend(page_raw.iter().take(take).cloned());
         let response_next_cursor = response.value.next_cursor;
 
         if !arguments.all || data.len() >= maximum || response_next_cursor.is_none() {
-            break response_next_cursor;
+            break if page_was_truncated {
+                None
+            } else {
+                response_next_cursor
+            };
         }
         let cursor = response_next_cursor.expect("checked above");
         if !seen_cursors.insert(cursor.clone()) {
@@ -533,10 +641,8 @@ async fn search_companies(
                 "API repeated a pagination cursor; refusing an infinite loop".to_owned(),
             ));
         }
+        // Search cursors are bound to the initial request limit.
         request.cursor = Some(cursor);
-        request.limit = arguments
-            .limit
-            .min(maximum.saturating_sub(data.len()).min(200) as u16);
     };
 
     let page = CompanyPage {
@@ -555,11 +661,21 @@ async fn search_companies(
 }
 
 fn search_filters(arguments: &crate::cli::CompanySearchArgs) -> Result<CompanyFilters, CgdError> {
-    let countries = arguments
-        .country
+    let address_countries = arguments
+        .address_country
         .iter()
-        .map(|country| normalize_country(country))
+        .map(|country| normalize_address_country(country))
         .collect::<Result<Vec<_>, _>>()?;
+    let jurisdiction = arguments
+        .jurisdiction
+        .as_deref()
+        .map(normalize_jurisdiction)
+        .transpose()?;
+    if jurisdiction.is_some() && !matches!(arguments.mode, Some(SearchModeArg::Structured)) {
+        return Err(CgdError::Usage(
+            "jurisdiction requires --mode structured".to_owned(),
+        ));
+    }
     let financial_requested = arguments.financial_field.is_some()
         || arguments.financial_period.is_some()
         || arguments.financial_currency.is_some()
@@ -604,14 +720,15 @@ fn search_filters(arguments: &crate::cli::CompanySearchArgs) -> Result<CompanyFi
         None
     };
     Ok(CompanyFilters {
-        countries,
-        company_status: normalize_filter_values(&arguments.status, "status")?,
+        address_countries,
+        jurisdiction,
+        company_status: normalize_status_values(&arguments.status)?,
         company_types: normalize_filter_values(&arguments.company_type, "type")?,
         financial,
     })
 }
 
-fn normalize_country(value: &str) -> Result<String, CgdError> {
+fn normalize_address_country(value: &str) -> Result<String, CgdError> {
     let value = value.trim().to_ascii_uppercase();
     if value.len() != 2
         || !value
@@ -619,8 +736,33 @@ fn normalize_country(value: &str) -> Result<String, CgdError> {
             .all(|character| character.is_ascii_alphabetic())
     {
         return Err(CgdError::Usage(format!(
-            "country {value:?} must be a two-letter ISO code"
+            "address country {value:?} must be a two-letter ISO code"
         )));
+    }
+    Ok(value)
+}
+
+fn normalize_jurisdiction(value: &str) -> Result<String, CgdError> {
+    let value = value.trim().to_ascii_uppercase();
+    let mut parts = value.split('-');
+    let country = parts.next().unwrap_or_default();
+    let subdivision = parts.next();
+    if parts.next().is_some()
+        || country.len() != 2
+        || !country
+            .chars()
+            .all(|character| character.is_ascii_alphabetic())
+        || subdivision.is_some_and(|code| {
+            !(1..=3).contains(&code.len())
+                || !code
+                    .chars()
+                    .all(|character| character.is_ascii_alphanumeric())
+        })
+    {
+        return Err(CgdError::Usage(
+            "jurisdiction must be an ISO 3166-1 alpha-2 code with an optional ISO 3166-2 subdivision, such as FI or CA-QC"
+                .to_owned(),
+        ));
     }
     Ok(value)
 }
@@ -673,6 +815,23 @@ fn normalize_filter_values(values: &[String], label: &str) -> Result<Vec<String>
     Ok(normalized.into_iter().collect())
 }
 
+/// `--status` values: Coragrid's status categories, trimmed and
+/// ASCII-lowercased, in sorted order; anything else is a usage error before
+/// any request.
+fn normalize_status_values(values: &[String]) -> Result<Vec<String>, CgdError> {
+    let mut normalized = BTreeSet::new();
+    for value in values {
+        let value = value.trim().to_ascii_lowercase();
+        if !matches!(value.as_str(), "active" | "inactive" | "unknown") {
+            return Err(CgdError::Usage(
+                "--status must be active, inactive or unknown".to_owned(),
+            ));
+        }
+        normalized.insert(value);
+    }
+    Ok(normalized.into_iter().collect())
+}
+
 fn parse_fiscal_year(value: &str) -> Result<i32, CgdError> {
     let year = value
         .strip_prefix("FY")
@@ -689,6 +848,33 @@ fn parse_fiscal_year(value: &str) -> Result<i32, CgdError> {
     Ok(year)
 }
 
+/// The ownership and relationship lists serve one page, so rows left beyond
+/// it are named on stderr, in every output format. `has_more` says only that
+/// more rows exist than were returned, whatever the page's length, so the
+/// notice claims no count.
+fn write_more_notice<E: Write>(
+    stderr: &mut E,
+    has_more: bool,
+    rows: &str,
+    limit: u16,
+) -> Result<(), CgdError> {
+    if !has_more {
+        return Ok(());
+    }
+    if limit < MAX_LIST_LIMIT {
+        writeln!(
+            stderr,
+            "notice: more {rows} exist than were returned with --limit {limit}; a higher --limit (at most {MAX_LIST_LIMIT}) may return more"
+        )?;
+    } else {
+        writeln!(
+            stderr,
+            "notice: more {rows} exist than were returned; --limit {MAX_LIST_LIMIT} is the maximum and no further page is served"
+        )?;
+    }
+    Ok(())
+}
+
 fn write_request_diagnostic<E: Write>(
     stderr: &mut E,
     verbosity: u8,
@@ -697,7 +883,7 @@ fn write_request_diagnostic<E: Write>(
     if verbosity > 0
         && let Some(request_id) = request_id
     {
-        writeln!(stderr, "request: {request_id}")?;
+        writeln!(stderr, "request: {}", escape_terminal_controls(request_id))?;
     }
     Ok(())
 }
@@ -744,7 +930,9 @@ mod tests {
     fn public_id_resolution_is_never_mixed_with_mutable_selectors() {
         let request = resolve_request(&ResolveArgs {
             query: "co_014d2pf2dbsqqg28t5cy4tqkff".to_owned(),
-            country: None,
+            address_country: None,
+            jurisdiction: None,
+            removed_country: None,
             domain: None,
             identifier: Vec::new(),
             limit: 5,
@@ -759,7 +947,10 @@ mod tests {
     fn financial_filter_requires_a_complete_typed_shape() {
         let arguments = crate::cli::CompanySearchArgs {
             query: None,
-            country: vec!["fi".to_owned()],
+            mode: None,
+            address_country: vec!["fi".to_owned()],
+            jurisdiction: None,
+            removed_country: None,
             status: Vec::new(),
             company_type: Vec::new(),
             limit: 25,

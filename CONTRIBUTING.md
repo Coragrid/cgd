@@ -4,9 +4,7 @@ Thank you for your interest in Coragrid CLI.
 
 ## Early alpha
 
-During the early alpha, `cgd` is developed and integration-qualified alongside
-Coragrid's API. Approved client releases are mirrored into this public
-repository.
+This repository receives approved client releases.
 
 Code contributions are not accepted yet. Please do not open implementation
 pull requests during this phase; they may be closed without technical review.

@@ -1,9 +1,9 @@
 use crate::client::{
-    ApiResponse, CallerResource, CompanyId, CompanyOfficerPage, CompanyPage, CompanyResource,
-    CoragridClient, DocumentId, DocumentResource, Envelope, ResolutionResource,
-    ResolveCompanyRequest, SearchCompaniesRequest,
+    ApiResponse, CallerResource, CompanyBeneficialOwnerPage, CompanyId, CompanyOfficerPage,
+    CompanyOwnershipInterestPage, CompanyPage, CompanyResource, CoragridClient, DocumentId,
+    DocumentResource, Envelope, ResolutionResource, ResolveCompanyRequest, SearchCompaniesRequest,
 };
-use crate::error::CgdError;
+use crate::error::{CgdError, ExitStatus};
 
 #[derive(Debug)]
 pub enum Effect {
@@ -24,6 +24,13 @@ pub enum Effect {
         company_id: CompanyId,
         limit: u16,
     },
+    /// Both lists of the ownership view, read together so one generation
+    /// answers for the view.
+    Ownership {
+        generation: u64,
+        company_id: CompanyId,
+        limit: u16,
+    },
     Document {
         generation: u64,
         document_id: DocumentId,
@@ -40,6 +47,7 @@ impl Effect {
             | Self::Resolve { generation, .. }
             | Self::Company { generation, .. }
             | Self::Officers { generation, .. }
+            | Self::Ownership { generation, .. }
             | Self::Document { generation, .. }
             | Self::Caller { generation } => *generation = value,
         }
@@ -51,6 +59,7 @@ impl Effect {
             Self::Resolve { .. } => "resolving company…",
             Self::Company { .. } => "loading canonical company…",
             Self::Officers { .. } => "loading current officers…",
+            Self::Ownership { .. } => "loading holders and beneficial owners…",
             Self::Document { .. } => "loading document metadata…",
             Self::Caller { .. } => "verifying authentication…",
         }
@@ -61,6 +70,10 @@ impl Effect {
 pub struct UiFailure {
     pub message: String,
     pub request_id: Option<String>,
+    /// A 403 (`permission_denied`), which the ownership view shows as a
+    /// locked list rather than a failure; it does not say which scope, if
+    /// any, is missing.
+    pub permission_denied: bool,
 }
 
 impl From<CgdError> for UiFailure {
@@ -68,6 +81,7 @@ impl From<CgdError> for UiFailure {
         Self {
             request_id: error.request_id().map(str::to_owned),
             message: error.to_string(),
+            permission_denied: error.exit_status() == ExitStatus::Permission,
         }
     }
 }
@@ -90,6 +104,12 @@ pub enum EffectResult {
         generation: u64,
         response: Result<ApiResponse<CompanyOfficerPage>, UiFailure>,
     },
+    Ownership {
+        generation: u64,
+        company_id: CompanyId,
+        holders: Result<ApiResponse<CompanyOwnershipInterestPage>, UiFailure>,
+        owners: Result<ApiResponse<CompanyBeneficialOwnerPage>, UiFailure>,
+    },
     Document {
         generation: u64,
         response: Result<ApiResponse<Envelope<DocumentResource>>, UiFailure>,
@@ -107,6 +127,7 @@ impl EffectResult {
             | Self::Resolve { generation, .. }
             | Self::Company { generation, .. }
             | Self::Officers { generation, .. }
+            | Self::Ownership { generation, .. }
             | Self::Document { generation, .. }
             | Self::Caller { generation, .. } => *generation,
         }
@@ -114,6 +135,14 @@ impl EffectResult {
 
     pub fn request_id(&self) -> Option<&str> {
         match self {
+            // A locked list's request ID before a served one's. A failed load
+            // reports the ID of the refusal it shows (`App::apply_ownership`).
+            Self::Ownership {
+                holders, owners, ..
+            } => match (holders, owners) {
+                (Err(error), _) | (_, Err(error)) => error.request_id.as_deref(),
+                (Ok(response), Ok(_)) => response.request_id.as_deref(),
+            },
             Self::Search {
                 response: Ok(response),
                 ..
@@ -200,6 +229,22 @@ pub async fn execute(client: CoragridClient, effect: Effect) -> EffectResult {
                 .await
                 .map_err(Into::into),
         },
+        Effect::Ownership {
+            generation,
+            company_id,
+            limit,
+        } => {
+            let (holders, owners) = tokio::join!(
+                client.get_company_ownership(&company_id, limit),
+                client.get_company_beneficial_owners(&company_id, limit),
+            );
+            EffectResult::Ownership {
+                generation,
+                company_id,
+                holders: holders.map_err(Into::into),
+                owners: owners.map_err(Into::into),
+            }
+        }
         Effect::Document {
             generation,
             document_id,

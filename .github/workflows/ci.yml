@@ -4,8 +4,8 @@ on:
   push:
     branches:
       - main
-    tags:
-      - "v*"
+  # Also at a release tag, to qualify its commit when no main run did:
+  # gh workflow run ci.yml -R coragrid/cgd --ref vX.Y.Z
   workflow_dispatch:
 
 permissions:
@@ -34,10 +34,10 @@ jobs:
         shell: bash
         run: |
           rustup toolchain install stable --profile minimal --component clippy,rustfmt
-          rustup toolchain install 1.88.0 --profile minimal
+          rustup toolchain install 1.89.0 --profile minimal
 
       - name: Verify the minimum supported Rust version
-        run: cargo +1.88.0 check --locked --all-targets
+        run: cargo +1.89.0 check --locked --all-targets
 
       - name: Check formatting
         run: cargo +stable fmt --check

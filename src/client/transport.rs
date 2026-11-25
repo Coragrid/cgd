@@ -1,7 +1,8 @@
 use std::time::{Duration, Instant, SystemTime};
 
+use http::Method;
 use reqwest::header::{HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER, USER_AGENT};
-use reqwest::{Method, StatusCode};
+use reqwest::StatusCode;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;
@@ -10,11 +11,12 @@ use url::Url;
 use zeroize::Zeroizing;
 
 use super::{
-    CallerResource, CompanyId, CompanyOfficerPage, CompanyPage, CompanyResource, DocumentId,
-    DocumentResource, Envelope, Problem, ResolutionResource, ResolveCompanyRequest,
-    SearchCompaniesRequest,
+    CallerResource, CompanyBeneficialOwnerPage, CompanyId, CompanyOfficerPage,
+    CompanyOwnershipInterestPage, CompanyPage, CompanyRelationshipsResource, CompanyResource,
+    DocumentId, DocumentResource, Envelope, FactId, FactResource, Problem, ResolutionResource,
+    ResolveCompanyRequest, SearchCompaniesRequest,
 };
-use crate::config::{is_loopback_url, Credential, EffectiveConfig};
+use crate::config::{format_timeout, is_loopback_url, Credential, EffectiveConfig};
 use crate::error::CgdError;
 
 const RESPONSE_LIMIT_BYTES: usize = 16 * 1024 * 1024;
@@ -108,7 +110,7 @@ impl CoragridClient {
         request: &ResolveCompanyRequest,
     ) -> Result<ApiResponse<Envelope<ResolutionResource>>, CgdError> {
         self.send(
-            Method::POST,
+            Method::QUERY,
             "v1/companies/resolve",
             Some(serialize_body(request)?),
             RetryPolicy::IDEMPOTENT_READ,
@@ -143,6 +145,61 @@ impl CoragridClient {
         .await
     }
 
+    pub async fn get_company_ownership(
+        &self,
+        company_id: &CompanyId,
+        limit: u16,
+    ) -> Result<ApiResponse<CompanyOwnershipInterestPage>, CgdError> {
+        self.send(
+            Method::GET,
+            &format!("v1/companies/{company_id}/ownership?limit={limit}"),
+            None,
+            RetryPolicy::IDEMPOTENT_READ,
+        )
+        .await
+    }
+
+    pub async fn get_company_beneficial_owners(
+        &self,
+        company_id: &CompanyId,
+        limit: u16,
+    ) -> Result<ApiResponse<CompanyBeneficialOwnerPage>, CgdError> {
+        self.send(
+            Method::GET,
+            &format!("v1/companies/{company_id}/beneficial-owners?limit={limit}"),
+            None,
+            RetryPolicy::IDEMPOTENT_READ,
+        )
+        .await
+    }
+
+    pub async fn get_company_relationships(
+        &self,
+        company_id: &CompanyId,
+        limit: u16,
+    ) -> Result<ApiResponse<CompanyRelationshipsResource>, CgdError> {
+        self.send(
+            Method::GET,
+            &format!("v1/companies/{company_id}/relationships?limit={limit}"),
+            None,
+            RetryPolicy::IDEMPOTENT_READ,
+        )
+        .await
+    }
+
+    pub async fn get_fact(
+        &self,
+        fact_id: &FactId,
+    ) -> Result<ApiResponse<Envelope<FactResource>>, CgdError> {
+        self.send(
+            Method::GET,
+            &format!("v1/facts/{fact_id}"),
+            None,
+            RetryPolicy::IDEMPOTENT_READ,
+        )
+        .await
+    }
+
     pub async fn get_document_metadata(
         &self,
         document_id: &DocumentId,
@@ -161,7 +218,7 @@ impl CoragridClient {
         request: &SearchCompaniesRequest,
     ) -> Result<ApiResponse<CompanyPage>, CgdError> {
         self.send(
-            Method::POST,
+            Method::QUERY,
             "v1/companies/search",
             Some(serialize_body(request)?),
             RetryPolicy::IDEMPOTENT_READ,
@@ -194,7 +251,7 @@ impl CoragridClient {
             Ok(result) => result,
             Err(_) => Err(CgdError::Timeout(format!(
                 "Coragrid API request exceeded {}",
-                humantime::format_duration(self.timeout)
+                format_timeout(self.timeout)
             ))),
         }
     }

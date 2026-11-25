@@ -6,6 +6,7 @@ use nix::sys::signal::Signal;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShutdownSignal {
     Interrupt,
+    #[cfg(unix)]
     Terminate,
 }
 
@@ -17,6 +18,7 @@ pub struct ShutdownSignals {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TuiSignal {
     Interrupt,
+    #[cfg(unix)]
     Terminate,
     #[cfg(unix)]
     Suspend,
@@ -105,10 +107,8 @@ impl TuiSignals {
         }
         #[cfg(not(unix))]
         {
-            Ok(match self.shutdown.recv().await? {
-                ShutdownSignal::Interrupt => TuiSignal::Interrupt,
-                ShutdownSignal::Terminate => TuiSignal::Terminate,
-            })
+            let ShutdownSignal::Interrupt = self.shutdown.recv().await?;
+            Ok(TuiSignal::Interrupt)
         }
     }
 }

@@ -73,6 +73,7 @@ impl TerminalSession {
         self.activate()
     }
 
+    #[cfg(unix)]
     fn activate(&mut self) -> Result<(), CgdError> {
         if self.active {
             return Ok(());
