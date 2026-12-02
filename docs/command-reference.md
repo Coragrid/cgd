@@ -16,7 +16,8 @@ Commands:
   config       Inspect effective non-secret configuration
   resolve      Resolve a name, domain, external identifier, or Coragrid company ID
   companies    Search and retrieve canonical companies
-  facts        Trace relationship and ownership facts to their evidence
+  financials   Read a company's financial statements and their lines
+  facts        Trace relationship, ownership and financial facts to their evidence
   documents    Inspect rights-qualified source document metadata
   tui          Launch the interactive Coragrid terminal interface
   completions  Generate deterministic shell completions
@@ -954,15 +955,174 @@ Options:
           Print help
 ```
 
+## `cgd financials`
+
+```text
+Read a company's financial statements and their lines
+
+Usage: cgd financials [OPTIONS] <COMMAND>
+
+Commands:
+  list  List a company's financial statements, newest first
+  get   Get one financial statement by permanent fin_ identifier
+
+Options:
+      --profile <PROFILE>
+          Select a local configuration profile
+
+      --output <OUTPUT>
+          Select the output representation
+
+          [possible values: table, json, jsonl, csv]
+
+      --json
+          Convenience alias for --output json
+
+      --no-color
+          Disable ANSI color output
+
+      --quiet
+          Print the primary identifier only where supported
+
+  -v, --verbose...
+          Increase diagnostic detail without exposing credentials or response bodies
+
+      --timeout <TIMEOUT>
+          Bound the complete request, such as 500ms, 10s, or 2m
+
+      --api-base-url <URL>
+          Override the API endpoint. Remote endpoints must use HTTPS
+
+      --no-pager
+          Disable paging of human output. Paging is currently off by default
+
+  -h, --help
+          Print help
+```
+
+## `cgd financials list`
+
+```text
+List a company's financial statements, newest first.
+
+One brief item per statement: its kind, reporting scope, fiscal year and period, currency, comparison period and the documents it was read from; no line and no value. One page with no cursor: the filters reach every statement. Statements whose sources are not cleared for values are left out and counted on stderr. Requires companies:read and financials:read.
+
+Usage: cgd financials list [OPTIONS] <COMPANY_ID>
+
+Arguments:
+  <COMPANY_ID>
+          Permanent Coragrid company ID
+
+Options:
+      --kind <KIND>
+          Statement kind, such as income_statement or balance_sheet. The API refuses a kind it does not serve
+
+      --profile <PROFILE>
+          Select a local configuration profile
+
+      --output <OUTPUT>
+          Select the output representation
+
+          [possible values: table, json, jsonl, csv]
+
+      --reporting-scope <REPORTING_SCOPE>
+          Reporting scope: company (the legal entity's own statements) or group (consolidated statements)
+
+          [possible values: company, group]
+
+      --fiscal-year-from <YEAR>
+          Earliest fiscal year, inclusive, from 1800 to 3000
+
+      --json
+          Convenience alias for --output json
+
+      --fiscal-year-to <YEAR>
+          Latest fiscal year, inclusive, from 1800 to 3000
+
+      --no-color
+          Disable ANSI color output
+
+      --limit <LIMIT>
+          Maximum statements to return
+
+          [default: 100]
+
+      --quiet
+          Print the primary identifier only where supported
+
+  -v, --verbose...
+          Increase diagnostic detail without exposing credentials or response bodies
+
+      --timeout <TIMEOUT>
+          Bound the complete request, such as 500ms, 10s, or 2m
+
+      --api-base-url <URL>
+          Override the API endpoint. Remote endpoints must use HTTPS
+
+      --no-pager
+          Disable paging of human output. Paging is currently off by default
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## `cgd financials get`
+
+```text
+Get one financial statement by permanent fin_ identifier.
+
+The statement's header and sources, then its lines in Coragrid's order: each key with its wording as filed, its value as an exact decimal string in the statement's currency, the comparison column's value, the fact that asserts it and where it stands in the filed document; a conflicting line has no value; then the keys the filing provably does not state. Requires companies:read and financials:read.
+
+Usage: cgd financials get [OPTIONS] <FINANCIAL_ID>
+
+Arguments:
+  <FINANCIAL_ID>
+          Permanent Coragrid financial statement ID
+
+Options:
+      --profile <PROFILE>
+          Select a local configuration profile
+
+      --output <OUTPUT>
+          Select the output representation
+
+          [possible values: table, json, jsonl, csv]
+
+      --json
+          Convenience alias for --output json
+
+      --no-color
+          Disable ANSI color output
+
+      --quiet
+          Print the primary identifier only where supported
+
+  -v, --verbose...
+          Increase diagnostic detail without exposing credentials or response bodies
+
+      --timeout <TIMEOUT>
+          Bound the complete request, such as 500ms, 10s, or 2m
+
+      --api-base-url <URL>
+          Override the API endpoint. Remote endpoints must use HTTPS
+
+      --no-pager
+          Disable paging of human output. Paging is currently off by default
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
 ## `cgd facts`
 
 ```text
-Trace relationship and ownership facts to their evidence
+Trace relationship, ownership and financial facts to their evidence
 
 Usage: cgd facts [OPTIONS] <COMMAND>
 
 Commands:
-  get  Get one fact by permanent fact_ identifier
+  get             Get one fact by permanent fact_ identifier
+  evidence-image  Save the image of one PDF evidence entry of a financial fact
 
 Options:
       --profile <PROFILE>
@@ -1003,7 +1163,7 @@ Options:
 ```text
 Get one fact by permanent fact_ identifier.
 
-The fact's identity and lifecycle and, while it is visible, its assertion: status, value, binding and statement as written, events and evidence. A restricted, split or tombstoned fact is its identity alone. Requires facts:read and companies:read, and ownership:read for an ownership fact; a fact the credential may not read answers as an unknown ID.
+The fact's identity and lifecycle and, while it is visible, its assertion: status, value, binding and statement as written, events and evidence. A financial fact has no events: it prints its amount, the statements that show it, and each evidence entry with the value as printed and where it stands in the filed document. A restricted, split or tombstoned fact is its identity alone. Requires facts:read and companies:read, with ownership:read for an ownership fact and financials:read for a financial fact; a fact the credential may not read answers as an unknown ID.
 
 Usage: cgd facts get [OPTIONS] <FACT_ID>
 
@@ -1022,6 +1182,70 @@ Options:
 
       --json
           Convenience alias for --output json
+
+      --no-color
+          Disable ANSI color output
+
+      --quiet
+          Print the primary identifier only where supported
+
+  -v, --verbose...
+          Increase diagnostic detail without exposing credentials or response bodies
+
+      --timeout <TIMEOUT>
+          Bound the complete request, such as 500ms, 10s, or 2m
+
+      --api-base-url <URL>
+          Override the API endpoint. Remote endpoints must use HTTPS
+
+      --no-pager
+          Disable paging of human output. Paging is currently off by default
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## `cgd facts evidence-image`
+
+```text
+Save the image of one PDF evidence entry of a financial fact.
+
+A PNG of about one page of the filed document around the value, the value outlined, with an attribution footer; never the document. The bytes are written to <PATH>.partial and published at <PATH> only when their SHA-256 equals the response's ETag; an existing file is replaced only with --force. With a file, stdout is the record of the saved file; with --out -, stdout is the PNG alone and must not be a terminal. Requires facts:read, companies:read, financials:read and evidence:images.
+
+Usage: cgd facts evidence-image [OPTIONS] --out <PATH> <FACT_ID> <EVIDENCE_ID>
+
+Arguments:
+  <FACT_ID>
+          Permanent Coragrid fact ID
+
+  <EVIDENCE_ID>
+          The evidence entry's ID, as the fact's evidence or a statement line names it
+
+Options:
+      --out <PATH>
+          The file to write, or - for stdout. No file name is taken from the server
+
+      --profile <PROFILE>
+          Select a local configuration profile
+
+      --force
+          Replace an existing regular file or symbolic link at --out
+
+      --output <OUTPUT>
+          Select the output representation
+
+          [possible values: table, json, jsonl, csv]
+
+      --highlight <HIGHLIGHT>
+          Outline the value (box) or draw nothing (none). Without it, the API outlines the value
+
+          [possible values: box, none]
+
+      --json
+          Convenience alias for --output json
+
+      --dpr <DPR>
+          The pixel ratio asked for, an upper bound: 1, 2 or 3. A page stored at a lower ratio is served at its own
 
       --no-color
           Disable ANSI color output

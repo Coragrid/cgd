@@ -47,6 +47,16 @@ pub enum CgdError {
     BrokenPipe,
     Interrupted,
     Internal(String),
+    /// A response refused with 401, 403, 404 or 451 whose problem body
+    /// cannot say so: a 451 whose body is not a problem, a problem that
+    /// disagrees with the response's status or request ID, or a body lost
+    /// in transit. The CLI reports `error` as it is (its message, request ID
+    /// and exit status: a 451 whose body is not a problem exits 70, not 4);
+    /// the terminal view counts the refusal by `status`.
+    Refused {
+        status: u16,
+        error: Box<CgdError>,
+    },
 }
 
 impl CgdError {
@@ -63,7 +73,10 @@ impl CgdError {
             Self::Api(problem) => match problem.status {
                 400 | 413 | 422 => ExitStatus::Usage,
                 401 => ExitStatus::Authentication,
-                403 => ExitStatus::Permission,
+                // A 451 (`source_rights_restricted`) is a refusal like a 403:
+                // the source is not cleared for this data, which no other
+                // request changes.
+                403 | 451 => ExitStatus::Permission,
                 404 => ExitStatus::NotFound,
                 409 => ExitStatus::Conflict,
                 429 => ExitStatus::RateLimit,
@@ -75,12 +88,14 @@ impl CgdError {
             Self::Decode(_) | Self::Io(_) | Self::Internal(_) => ExitStatus::Internal,
             Self::BrokenPipe => ExitStatus::Success,
             Self::Interrupted => ExitStatus::Interrupted,
+            Self::Refused { error, .. } => error.exit_status(),
         }
     }
 
     pub fn request_id(&self) -> Option<&str> {
         match self {
             Self::Api(problem) => Some(problem.request_id.as_str()),
+            Self::Refused { error, .. } => error.request_id(),
             _ => None,
         }
     }
@@ -110,6 +125,7 @@ impl fmt::Display for CgdError {
             Self::Io(error) => write!(formatter, "I/O error: {error}"),
             Self::BrokenPipe => formatter.write_str("output pipe closed"),
             Self::Interrupted => formatter.write_str("interrupted"),
+            Self::Refused { error, .. } => error.fmt(formatter),
         }
     }
 }

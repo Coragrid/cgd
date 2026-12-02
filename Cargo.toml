@@ -1,6 +1,6 @@
 [package]
 name = "cgd"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Official command-line interface for Coragrid source-linked private-market data infrastructure"
@@ -27,6 +27,21 @@ include = [
   "rustfmt.toml",
 ]
 
+# For a version published to crates.io with this table, `cargo binstall cgd`
+# by default downloads the archive of the GitHub Release of tag vX.Y.Z and,
+# without one for the target, builds from source. Executables built by a
+# third party (cargo-quickinstall) are off unless the caller overrides the
+# strategies.
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-{ target }.tar.gz"
+bin-dir = "{ name }-v{ version }-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+disabled-strategies = ["quick-install"]
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-{ target }.zip"
+pkg-fmt = "zip"
+
 [[bin]]
 name = "cgd"
 path = "src/main.rs"
@@ -43,6 +58,8 @@ http = "=1.5.0"
 httpdate = "1.0.3"
 keyring = { version = "4.1.5", default-features = false, features = ["v1"] }
 rand = "0.10"
+# SHA-256 of the evidence image; already in the graph through rustls.
+ring = { version = "0.17.14", default-features = false }
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm_0_29"] }
 reqwest = { version = "0.12", default-features = false, features = ["gzip", "rustls-tls"] }
 rpassword = "=7.5.4"

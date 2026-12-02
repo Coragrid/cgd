@@ -8,7 +8,7 @@ for Coragrid's source-linked private-market data infrastructure.
 
 ## Quickstart
 
-The current release is `0.3.1`. Install the latest release from crates.io:
+The current release is `0.4.0`. Install the latest release from crates.io:
 
 ```bash
 cargo install cgd --locked
@@ -33,6 +33,36 @@ cgd auth status
 
 Installing `cgd` does not grant Coragrid API access. Visit
 [coragrid.com](https://coragrid.com) for access information.
+
+## Release archives
+
+A [GitHub Release](https://github.com/coragrid/cgd/releases) with archives
+has one per target: `cgd-vX.Y.Z-<target>.tar.gz` for
+`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` and
+`aarch64-apple-darwin`, `cgd-vX.Y.Z-x86_64-pc-windows-msvc.zip`, and
+`cgd-vX.Y.Z-x86_64-apple-darwin.tar.gz` when that best-effort build
+succeeds. Each archive holds the executable, shell completions, license
+files and third-party notices. Unix archives also include man pages.
+The Linux executables need glibc 2.17 or newer, the macOS executables
+macOS 11 or newer. Each archive is built and smoke-tested on its own
+platform; that is not a promise of support for the platform.
+
+Check an archive against its checksum and its build provenance:
+
+```bash
+sha256sum --check cgd-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz.sha256
+gh attestation verify cgd-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz --repo coragrid/cgd
+```
+
+On macOS, use `shasum -a 256 --check` for the first command.
+`cgd-vX.Y.Z-SHA256SUMS` lists every other asset of the release, and
+`cgd-vX.Y.Z-<target>.cdx.json` is the CycloneDX SBOM of a target.
+`cgd-vX.Y.Z-release.json` records for each target whether its executable
+carries a publisher signature. Until Coragrid's code signing is configured,
+they do not: the macOS executables have no Developer ID signature or
+notarization (an arm64 executable can carry the linker's ad-hoc signature),
+and the Windows executable has no Authenticode signature, so the operating
+system may warn before running them.
 
 ## Usage
 

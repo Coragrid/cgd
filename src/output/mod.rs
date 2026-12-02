@@ -2,19 +2,46 @@ use std::io::Write;
 
 use serde::Serialize;
 use serde_json::Value;
+use unicode_width::UnicodeWidthStr;
 
 use crate::client::{
     CallerResource, CompanyBeneficialOwnerPage, CompanyId, CompanyIdentifier, CompanyOfficerPage,
     CompanyOwnershipInterestPage, CompanyPage, CompanyRelationshipsResource, CompanyResource,
-    CompanyStatus, DocumentResource, FactAssertion, FactResource, FactTrace, FactValidTime, Holder,
-    LegalPerson, OwnershipHolding, OwnershipListItem, OwnershipThreshold, ResolutionCandidate,
-    ResolutionResource, StatedEntity, UnitOf, WrittenKey,
+    CompanyStatus, DocumentResource, EvidenceRect, FactAssertion, FactEvidenceImage, FactResource,
+    FactTrace, FactValidTime, FinancialAccuracy, FinancialEvidenceEntry,
+    FinancialEvidenceReference, FinancialFactTrace, FinancialLineItem, FinancialPeriod,
+    FinancialSource, FinancialStatementHeader, FinancialStatementListPage,
+    FinancialStatementResource, FinancialStatementSummary, Holder, LegalPerson, OwnershipHolding,
+    OwnershipListItem, OwnershipThreshold, ResolutionCandidate, ResolutionResource, StatedEntity,
+    UnitOf, WrittenKey,
 };
 use crate::config::{
     display_origin, format_timeout, ConfigProfiles, EffectiveConfig, OutputFormat,
 };
 use crate::credential_store::CredentialReference;
 use crate::error::CgdError;
+
+/// The record of a saved evidence image, its members in the documented
+/// order.
+#[derive(Debug, Clone, Serialize)]
+pub struct SavedImage {
+    pub path: String,
+    pub byte_size: u64,
+    pub sha256: String,
+    pub media_type: String,
+    pub fact_id: String,
+    pub evidence_id: String,
+}
+
+/// The CSV header of a saved evidence image's record.
+const SAVED_IMAGE_CSV_HEADERS: [&str; 6] = [
+    "path",
+    "byte_size",
+    "sha256",
+    "media_type",
+    "fact_id",
+    "evidence_id",
+];
 
 pub struct Renderer<'a, W> {
     writer: &'a mut W,
@@ -159,8 +186,113 @@ impl<'a, W: Write> Renderer<'a, W> {
         match self.format {
             OutputFormat::Json => self.json(envelope_data(raw)?),
             OutputFormat::Jsonl => self.json_line(envelope_data(raw)?),
-            OutputFormat::Csv => self.fact_csv(fact),
-            OutputFormat::Table => self.fact_table(fact),
+            OutputFormat::Csv => self.fact_csv(fact, raw),
+            OutputFormat::Table => self.fact_table(fact, raw),
+        }
+    }
+
+    /// The stderr notice of a table or CSV that printed a fact of a family
+    /// this version does not read; JSON and JSONL print its assertion.
+    pub fn fact_notice(&self, fact: &FactResource, raw: &Value) -> Option<String> {
+        let unread = matches!(fact.assertion, Some(FactAssertion::Unknown));
+        let rendered = matches!(self.format, OutputFormat::Csv | OutputFormat::Table);
+        (unread && rendered && !self.quiet).then(|| {
+            format!(
+                "notice: this cgd version does not read the {} fact family; --output json prints its assertion as served",
+                escape_terminal_controls(&served_family(raw))
+            )
+        })
+    }
+
+    /// The record of a saved evidence image: key and value lines, one JSON
+    /// object (on one line in JSONL), CSV with its header, or the path
+    /// alone, exactly as given when redirected and escaped on a terminal.
+    pub fn saved_image(&mut self, record: &SavedImage) -> Result<(), CgdError> {
+        if self.quiet {
+            if self.terminal {
+                return self.line(&record.path);
+            }
+            return self.escaped_line(&record.path);
+        }
+        match self.format {
+            // The file is saved and verified: a closed pipe while its record
+            // is written is the CLI's closed-pipe path, as in the other modes.
+            OutputFormat::Json => {
+                serde_json::to_writer_pretty(&mut *self.writer, record)
+                    .map_err(json_write_error)?;
+                self.line("")
+            }
+            OutputFormat::Jsonl => {
+                serde_json::to_writer(&mut *self.writer, record).map_err(json_write_error)?;
+                self.line("")
+            }
+            OutputFormat::Csv => {
+                let terminal = self.terminal;
+                let mut csv = csv::Writer::from_writer(&mut *self.writer);
+                csv.write_record(SAVED_IMAGE_CSV_HEADERS)?;
+                write_csv_record(
+                    &mut csv,
+                    terminal,
+                    [
+                        record.path.clone(),
+                        record.byte_size.to_string(),
+                        record.sha256.clone(),
+                        record.media_type.clone(),
+                        record.fact_id.clone(),
+                        record.evidence_id.clone(),
+                    ],
+                )?;
+                csv.flush()?;
+                Ok(())
+            }
+            OutputFormat::Table => {
+                self.kv("path", &record.path)?;
+                self.kv("byte size", &record.byte_size.to_string())?;
+                self.kv("SHA-256", &record.sha256)?;
+                self.kv("media type", &record.media_type)?;
+                self.kv("fact ID", &record.fact_id)?;
+                self.kv("evidence ID", &record.evidence_id)
+            }
+        }
+    }
+
+    /// The statement list: the page as served, one item per JSONL line, one
+    /// CSV row or table row per statement, or the `fin_` IDs alone.
+    pub fn financial_statements(
+        &mut self,
+        page: &FinancialStatementListPage,
+        raw: &Value,
+    ) -> Result<(), CgdError> {
+        if self.quiet {
+            for item in &page.data {
+                self.line(item.financial_id.as_str())?;
+            }
+            return Ok(());
+        }
+        match self.format {
+            OutputFormat::Json => self.json(raw),
+            OutputFormat::Jsonl => self.json_data_lines(raw, "financial statement list"),
+            OutputFormat::Csv => self.financial_statements_csv(page),
+            OutputFormat::Table => self.financial_statements_table(page),
+        }
+    }
+
+    /// One statement: its `data` as served, on one line in JSONL; one CSV
+    /// row per line item and per absent item; the header and the lines in a
+    /// table; or the `fin_` ID alone.
+    pub fn financial_statement(
+        &mut self,
+        statement: &FinancialStatementResource,
+        raw: &Value,
+    ) -> Result<(), CgdError> {
+        if self.quiet {
+            return self.line(statement.id.as_str());
+        }
+        match self.format {
+            OutputFormat::Json => self.json(envelope_data(raw)?),
+            OutputFormat::Jsonl => self.json_line(envelope_data(raw)?),
+            OutputFormat::Csv => self.financial_statement_csv(statement),
+            OutputFormat::Table => self.financial_statement_table(statement),
         }
     }
 
@@ -949,6 +1081,7 @@ impl<'a, W: Write> Renderer<'a, W> {
             "NAME",
             "ID OR KEY",
             "FACT OR REASON",
+            "KIND",
         ]))?;
         match resource.unit_of.as_ref() {
             Some(UnitOf::UnitOf { fact_id, entity }) => {
@@ -958,6 +1091,7 @@ impl<'a, W: Write> Renderer<'a, W> {
                     &clip(entity.name.as_deref().unwrap_or("n/a"), 40),
                     &clip(&legal_person_key(entity), 29),
                     fact_id,
+                    "",
                 ]))?;
             }
             Some(UnitOf::UnitOfStatement { reason, stated }) => {
@@ -967,17 +1101,20 @@ impl<'a, W: Write> Renderer<'a, W> {
                     &clip(stated.name.as_deref().unwrap_or("n/a"), 40),
                     &clip(&stated_key(None, stated), 29),
                     reason,
+                    "",
                 ]))?;
             }
             None => {}
         }
         for unit in &resource.units {
+            let node = &unit.node;
             self.line(&relationship_line([
                 "unit",
-                legal_person_state(unit),
-                &clip(unit.name.as_deref().unwrap_or("n/a"), 40),
-                &clip(&legal_person_key(unit), 29),
+                legal_person_state(node),
+                &clip(node.name.as_deref().unwrap_or("n/a"), 40),
+                &clip(&legal_person_key(node), 29),
                 "n/a",
+                unit_kind(unit.kind.as_deref()),
             ]))?;
         }
         Ok(())
@@ -1003,6 +1140,7 @@ impl<'a, W: Write> Renderer<'a, W> {
             "stated_country",
             "stated_register_label",
             "stated_number",
+            "kind",
         ])?;
         let company_id = resource.company_id.to_string();
         let empty = StatedEntity::default();
@@ -1012,6 +1150,7 @@ impl<'a, W: Write> Renderer<'a, W> {
                 record.push(String::new());
                 record.extend(legal_person_csv_fields(entity));
                 record.extend(stated_csv_fields(&empty));
+                record.push(String::new());
                 write_csv_record(&mut csv, terminal, record)?;
             }
             Some(UnitOf::UnitOfStatement { reason, stated }) => {
@@ -1023,6 +1162,7 @@ impl<'a, W: Write> Renderer<'a, W> {
                 ];
                 record.extend(std::iter::repeat_n(String::new(), 5));
                 record.extend(stated_csv_fields(stated));
+                record.push(String::new());
                 write_csv_record(&mut csv, terminal, record)?;
             }
             None => {}
@@ -1034,8 +1174,9 @@ impl<'a, W: Write> Renderer<'a, W> {
                 String::new(),
                 String::new(),
             ];
-            record.extend(legal_person_csv_fields(unit));
+            record.extend(legal_person_csv_fields(&unit.node));
             record.extend(stated_csv_fields(&empty));
+            record.push(unit_kind(unit.kind.as_deref()).to_owned());
             write_csv_record(&mut csv, terminal, record)?;
         }
         csv.flush()?;
@@ -1044,8 +1185,9 @@ impl<'a, W: Write> Renderer<'a, W> {
 
     /// The identity first; then, while the fact is visible, the assertion,
     /// its value, the binding and the statement as written, the events and
-    /// the evidence. A fact served without its assertion says why.
-    fn fact_table(&mut self, fact: &FactResource) -> Result<(), CgdError> {
+    /// the evidence. A fact served without its assertion says why; a family
+    /// this version does not read prints its name alone.
+    fn fact_table(&mut self, fact: &FactResource, raw: &Value) -> Result<(), CgdError> {
         self.kv("ID", fact.id.as_str())?;
         self.kv("lifecycle", &fact.lifecycle)?;
         if !fact.successor_ids.is_empty() {
@@ -1054,8 +1196,13 @@ impl<'a, W: Write> Renderer<'a, W> {
         let Some(assertion) = fact.assertion.as_ref() else {
             return self.kv("assertion", withheld_assertion(&fact.lifecycle));
         };
-        let trace = assertion.trace();
-        self.kv("family", fact_family(assertion))?;
+        self.kv("family", &fact_family(assertion, raw))?;
+        if let FactAssertion::Financial(trace) = assertion {
+            return self.financial_fact_table(trace);
+        }
+        let Some(trace) = assertion.trace() else {
+            return Ok(());
+        };
         self.kv("field", &format!("{} {}", trace.field, trace.field_version))?;
         self.kv("subject", trace.subject_id.as_str())?;
         self.kv("assertion kind", &trace.assertion_kind)?;
@@ -1120,6 +1267,8 @@ impl<'a, W: Write> Renderer<'a, W> {
                 self.kv("direct", holding.is_direct.map_or("n/a", yes_no))?;
                 self.kv("control basis", or_na(&holding.control_basis))?;
             }
+            // Neither has the shared trace: the table ended above.
+            FactAssertion::Financial(_) | FactAssertion::Unknown => {}
         }
         self.fact_statement(trace)?;
         self.line("")?;
@@ -1182,8 +1331,12 @@ impl<'a, W: Write> Renderer<'a, W> {
 
     /// One `fact` record, then one `event` record per event and one
     /// `evidence` record per evidence entry, in the API's order; each fills
-    /// `fact_id`, `record` and its own columns.
-    fn fact_csv(&mut self, fact: &FactResource) -> Result<(), CgdError> {
+    /// `fact_id`, `record` and its own columns. A family this version does
+    /// not read fills `family` alone after the identity.
+    fn fact_csv(&mut self, fact: &FactResource, raw: &Value) -> Result<(), CgdError> {
+        if let Some(FactAssertion::Financial(trace)) = fact.assertion.as_ref() {
+            return self.financial_fact_csv(fact, trace);
+        }
         let terminal = self.terminal;
         let mut csv = csv::Writer::from_writer(&mut *self.writer);
         csv.write_record(FACT_CSV_HEADERS)?;
@@ -1202,13 +1355,15 @@ impl<'a, W: Write> Renderer<'a, W> {
             "lifecycle",
             [fact.lifecycle.clone(), join_ids(&fact.successor_ids, "|")],
         );
-        let trace = fact.assertion.as_ref().map(FactAssertion::trace);
+        if let Some(assertion) = fact.assertion.as_ref() {
+            fill_fact_csv(&mut record, "family", [fact_family(assertion, raw)]);
+        }
+        let trace = fact.assertion.as_ref().and_then(FactAssertion::trace);
         if let (Some(assertion), Some(trace)) = (fact.assertion.as_ref(), trace) {
             fill_fact_csv(
                 &mut record,
-                "family",
+                "field",
                 [
-                    fact_family(assertion).to_owned(),
                     trace.field.clone(),
                     trace.field_version.clone(),
                     trace.subject_id.to_string(),
@@ -1241,6 +1396,7 @@ impl<'a, W: Write> Renderer<'a, W> {
                         holding_csv_fields(&value.holding).into_iter().take(8),
                     );
                 }
+                FactAssertion::Financial(_) | FactAssertion::Unknown => {}
             }
             if let Some(binding) = trace.binding.as_ref() {
                 fill_fact_csv(
@@ -1289,6 +1445,298 @@ impl<'a, W: Write> Renderer<'a, W> {
                     evidence.linked_at.clone(),
                 ],
             );
+            write_csv_record(&mut csv, terminal, record)?;
+        }
+        csv.flush()?;
+        Ok(())
+    }
+
+    /// A financial fact after its identity and family: the trace, the
+    /// value and the statements that show it, then one block of key and
+    /// value lines per evidence entry, in the API's order. Each block prints
+    /// the members every entry has, `n/a` where absent, then the members of
+    /// its kind that it carries. There is no event table.
+    fn financial_fact_table(&mut self, trace: &FinancialFactTrace) -> Result<(), CgdError> {
+        for (key, value) in financial_fact_fields(trace) {
+            self.kv(key, &value)?;
+        }
+        for entry in &trace.evidence {
+            self.line("")?;
+            for (key, value) in financial_evidence_fields(entry, ImageLines::Plan) {
+                self.kv(key, &value)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The 53 columns of every fact and the financial ones appended: one
+    /// `fact` record with the value and the statement IDs, then one
+    /// `evidence` record per entry, in the API's order. A financial fact has
+    /// no `event` record.
+    fn financial_fact_csv(
+        &mut self,
+        fact: &FactResource,
+        trace: &FinancialFactTrace,
+    ) -> Result<(), CgdError> {
+        let terminal = self.terminal;
+        let mut csv = csv::Writer::from_writer(&mut *self.writer);
+        csv.write_record(FACT_CSV_HEADERS)?;
+        let fill = |record: &mut [String], column: &str, values: Vec<String>| {
+            fill_csv_columns(&FACT_CSV_HEADERS, record, column, values);
+        };
+        let new_record = |kind: &str| {
+            let mut record = vec![String::new(); FACT_CSV_HEADERS.len()];
+            fill(
+                &mut record,
+                "fact_id",
+                vec![fact.id.to_string(), kind.to_owned()],
+            );
+            record
+        };
+        let mut record = new_record("fact");
+        fill(
+            &mut record,
+            "lifecycle",
+            vec![
+                fact.lifecycle.clone(),
+                join_ids(&fact.successor_ids, "|"),
+                "financial".to_owned(),
+                trace.field.clone(),
+                trace.field_version.clone(),
+                trace.subject_id.to_string(),
+                trace.assertion_kind.clone(),
+                trace.valid_time.kind.clone(),
+                text(&trace.valid_time.from),
+                text(&trace.valid_time.to),
+                trace.asserted_at.clone(),
+                trace.status.clone(),
+            ],
+        );
+        let value = &trace.value;
+        fill(
+            &mut record,
+            "amount",
+            vec![
+                value.amount.clone(),
+                value.currency.clone(),
+                value.accuracy.basis.clone(),
+                accuracy_decimals(&value.accuracy),
+                value.reporting_scope.clone(),
+                trace
+                    .statements
+                    .iter()
+                    .map(|statement| statement.financial_id.to_string())
+                    .collect::<Vec<_>>()
+                    .join("|"),
+            ],
+        );
+        write_csv_record(&mut csv, terminal, record)?;
+        for entry in &trace.evidence {
+            let mut record = new_record("evidence");
+            fill(
+                &mut record,
+                "evidence_role",
+                vec![
+                    entry.role.clone(),
+                    entry.source.system.clone(),
+                    entry.observed_at.clone(),
+                    entry.linked_at.clone(),
+                ],
+            );
+            fill(
+                &mut record,
+                "evidence_id",
+                vec![
+                    entry.id.clone(),
+                    entry.kind.clone(),
+                    entry.document_id.to_string(),
+                    text(&entry.display_value),
+                    entry.scale.to_string(),
+                    bool_text(entry.negated).to_owned(),
+                    entry.amount.clone(),
+                    entry
+                        .decimals
+                        .map(|decimals| decimals.to_string())
+                        .unwrap_or_default(),
+                    entry.local_name.clone(),
+                    entry.local_name_source.clone(),
+                    text(&entry.section_heading),
+                    text(&entry.element_id),
+                    text(&entry.xpath),
+                    text(&entry.pointer),
+                    text(&entry.table),
+                    text(&entry.row),
+                    text(&entry.column),
+                    entry
+                        .value_page()
+                        .map(|page| page.to_string())
+                        .unwrap_or_default(),
+                    entry
+                        .image
+                        .as_ref()
+                        .map(|image| image.status.clone())
+                        .unwrap_or_default(),
+                ],
+            );
+            write_csv_record(&mut csv, terminal, record)?;
+        }
+        csv.flush()?;
+        Ok(())
+    }
+
+    fn financial_statements_table(
+        &mut self,
+        page: &FinancialStatementListPage,
+    ) -> Result<(), CgdError> {
+        self.company_subject(&page.company_id, &page.requested_company_id)?;
+        self.line("")?;
+        let mut rows = vec![[
+            "FINANCIAL ID",
+            "KIND",
+            "SCOPE",
+            "PERIOD",
+            "CURRENCY",
+            "COMPARATIVE",
+            "SOURCE",
+        ]
+        .map(str::to_owned)];
+        rows.extend(page.data.iter().map(financial_statement_row));
+        self.aligned_table(&FINANCIAL_STATEMENT_COLUMNS, &rows)
+    }
+
+    fn financial_statements_csv(
+        &mut self,
+        page: &FinancialStatementListPage,
+    ) -> Result<(), CgdError> {
+        let terminal = self.terminal;
+        let mut csv = csv::Writer::from_writer(&mut *self.writer);
+        csv.write_record(FINANCIAL_LIST_CSV_HEADERS)?;
+        for item in &page.data {
+            let header = &item.header;
+            let comparative = header.comparative_period.clone().unwrap_or_default();
+            let sources = &item.sources;
+            let joined = |cell: fn(&FinancialSource) -> String| {
+                sources.iter().map(cell).collect::<Vec<_>>().join("|")
+            };
+            let mut record = vec![item.financial_id.to_string()];
+            record.extend(statement_header_csv_fields(header));
+            record.extend([
+                text(&header.accounting_standard),
+                text(&comparative.period_start),
+                text(&comparative.period_end),
+                text(&comparative.as_of),
+                joined(|source| source.source.system.clone()),
+                joined(|source| source.document_id.to_string()),
+                joined(|source| source.format.clone()),
+                joined(|source| text(&source.filed_on)),
+            ]);
+            write_csv_record(&mut csv, terminal, record)?;
+        }
+        csv.flush()?;
+        Ok(())
+    }
+
+    /// The header as key and value lines, each source with its terms, then
+    /// one row per line and the keys the filing provably does not state.
+    fn financial_statement_table(
+        &mut self,
+        statement: &FinancialStatementResource,
+    ) -> Result<(), CgdError> {
+        let header = &statement.header;
+        self.kv("ID", statement.id.as_str())?;
+        self.kv("lifecycle", &statement.lifecycle.status)?;
+        self.kv("company", statement.company_id.as_str())?;
+        self.kv("kind", &header.kind)?;
+        self.kv("reporting scope", &header.reporting_scope)?;
+        self.kv(
+            "fiscal year",
+            &header
+                .fiscal_year
+                .map_or_else(|| "n/a".to_owned(), |year| year.to_string()),
+        )?;
+        self.kv("fiscal period", &header.fiscal_period)?;
+        self.kv("period", &statement_period(&header.period))?;
+        self.kv("currency", &header.currency)?;
+        self.kv("accounting standard", or_na(&header.accounting_standard))?;
+        self.kv(
+            "comparative period",
+            &header
+                .comparative_period
+                .as_ref()
+                .map_or_else(|| "n/a".to_owned(), statement_period),
+        )?;
+        for source in &statement.sources {
+            self.kv("source", source.document_id.as_str())?;
+            self.kv("source system", &source.source.system)?;
+            self.kv("format", &source.format)?;
+            self.kv("filed on", or_na(&source.filed_on))?;
+            self.kv("language", or_na(&source.language))?;
+            self.kv("licence", or_na(&source.licence))?;
+            self.kv("attribution", or_na(&source.attribution))?;
+        }
+        self.line("")?;
+        let mut rows = vec![[
+            "KEY",
+            "NAME",
+            "LOCAL NAME",
+            "VALUE",
+            "COMPARATIVE",
+            "FACT ID",
+            "EVIDENCE",
+        ]
+        .map(str::to_owned)];
+        for line in &statement.line_items {
+            rows.push([
+                line.key.clone(),
+                clip(&line.name, 25),
+                clip(&line.local_name, 28),
+                financial_line_cell(line),
+                financial_line_comparative(line).to_owned(),
+                financial_line_facts(line),
+                line.evidence
+                    .as_ref()
+                    .map_or_else(|| "n/a".to_owned(), evidence_locator),
+            ]);
+        }
+        self.aligned_table(&FINANCIAL_LINE_COLUMNS, &rows)?;
+        if !statement.absent_line_items.is_empty() {
+            self.line("")?;
+            let mut rows = vec![["ABSENT KEY", "NAME", "REASON"].map(str::to_owned)];
+            for absent in &statement.absent_line_items {
+                rows.push([
+                    absent.key.clone(),
+                    clip(&absent.name, 25),
+                    absent.reason.clone(),
+                ]);
+            }
+            self.aligned_table(&[25, 25], &rows)?;
+        }
+        Ok(())
+    }
+
+    /// One `line` record per line item, then one `absent` record per absent
+    /// item, each repeating the statement's header columns.
+    fn financial_statement_csv(
+        &mut self,
+        statement: &FinancialStatementResource,
+    ) -> Result<(), CgdError> {
+        let terminal = self.terminal;
+        let mut csv = csv::Writer::from_writer(&mut *self.writer);
+        csv.write_record(FINANCIAL_STATEMENT_CSV_HEADERS)?;
+        let mut header = vec![statement.id.to_string()];
+        header.extend(statement_header_csv_fields(&statement.header));
+        for line in &statement.line_items {
+            let mut record = header.clone();
+            record.extend(financial_line_csv_fields(line));
+            write_csv_record(&mut csv, terminal, record)?;
+        }
+        for absent in &statement.absent_line_items {
+            let mut record = header.clone();
+            record.extend(["absent".to_owned(), absent.key.clone(), absent.name.clone()]);
+            // Every line column from `line_type` to `conflicting_fact_ids`
+            // stays empty, and so does any column appended after them.
+            record.resize(FINANCIAL_STATEMENT_CSV_HEADERS.len(), String::new());
+            record[ABSENT_REASON_COLUMN].clone_from(&absent.reason);
             write_csv_record(&mut csv, terminal, record)?;
         }
         csv.flush()?;
@@ -1442,18 +1890,74 @@ impl<'a, W: Write> Renderer<'a, W> {
     }
 
     fn line(&mut self, value: &str) -> Result<(), CgdError> {
-        self.writer
-            .write_all(escape_terminal_controls(value).as_bytes())?;
+        self.escaped_line(&escape_terminal_text(value))
+    }
+
+    /// Writes a line whose text is already escaped for the terminal.
+    fn escaped_line(&mut self, escaped: &str) -> Result<(), CgdError> {
+        self.writer.write_all(escaped.as_bytes())?;
         self.writer.write_all(b"\n")?;
+        Ok(())
+    }
+
+    /// Writes rows of cells as aligned columns. Each cell is escaped first,
+    /// and each column but the last is as wide as its minimum or its widest
+    /// cell, in display cells, so a long cell widens its column instead of
+    /// moving the cells after it.
+    fn aligned_table<const N: usize>(
+        &mut self,
+        minimums: &[usize],
+        rows: &[[String; N]],
+    ) -> Result<(), CgdError> {
+        let rows = rows
+            .iter()
+            .map(|row| row.each_ref().map(|cell| escape_terminal_text(cell)))
+            .collect::<Vec<_>>();
+        let mut widths = minimums.to_vec();
+        for row in &rows {
+            for (width, cell) in widths.iter_mut().zip(row) {
+                *width = (*width).max(UnicodeWidthStr::width(cell.as_str()));
+            }
+        }
+        for row in &rows {
+            let mut line = String::new();
+            for (index, cell) in row.iter().enumerate() {
+                if index > 0 {
+                    line.push(' ');
+                }
+                line.push_str(cell);
+                if let Some(width) = widths.get(index) {
+                    let padding = width.saturating_sub(UnicodeWidthStr::width(cell.as_str()));
+                    line.extend(std::iter::repeat_n(' ', padding));
+                }
+            }
+            self.escaped_line(&line)?;
+        }
         Ok(())
     }
 }
 
 /// Keep untrusted human output inert without changing machine-readable data.
+/// The terminal UI's escaper: control characters only.
 pub(crate) fn escape_terminal_controls(value: &str) -> String {
+    escape_characters(value, false)
+}
+
+/// The headless tables', terminal CSV's and notices' escaper: control
+/// characters and the bidirectional formatting characters that can reorder
+/// how a line reads.
+pub(crate) fn escape_terminal_text(value: &str) -> String {
+    escape_characters(value, true)
+}
+
+fn escape_characters(value: &str, escape_bidi: bool) -> String {
     let mut escaped = String::with_capacity(value.len());
     for character in value.chars() {
-        if character.is_control() {
+        let bidi = matches!(
+            character,
+            '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+        );
+        if character.is_control() || (escape_bidi && bidi) {
             escaped.extend(character.escape_default());
         } else {
             escaped.push(character);
@@ -1495,9 +1999,21 @@ fn beneficial_owner_line(columns: [&str; 8]) -> String {
     )
 }
 
-fn relationship_line(columns: [&str; 5]) -> String {
-    let [row, entity, name, key, fact] = columns;
-    format!("{row:<7} {entity:<14} {name:<40} {key:<29} {fact}")
+/// A row without a kind ends at its fact or reason, as before the column.
+fn relationship_line(columns: [&str; 6]) -> String {
+    let [row, entity, name, key, fact, kind] = columns;
+    if kind.is_empty() {
+        format!("{row:<7} {entity:<14} {name:<40} {key:<29} {fact}")
+    } else {
+        format!("{row:<7} {entity:<14} {name:<40} {key:<29} {fact:<31} {kind}")
+    }
+}
+
+/// The kind as the table and the CSV print it: one of the documented
+/// values, else nothing. JSON output keeps what the API sent.
+fn unit_kind(kind: Option<&str>) -> &str {
+    kind.filter(|kind| matches!(*kind, "branch" | "foreign_registration" | "subunit"))
+        .unwrap_or_default()
 }
 
 fn fact_event_line(columns: [&str; 4]) -> String {
@@ -1510,8 +2026,482 @@ fn fact_evidence_line(columns: [&str; 4]) -> String {
     format!("{role:<13} {source:<32} {observed:<27} {linked}")
 }
 
-/// The `fact` CSV columns; an `event` or `evidence` record fills its own.
-const FACT_CSV_HEADERS: [&str; 53] = [
+/// The statement list table's minimum width of each column but the last.
+const FINANCIAL_STATEMENT_COLUMNS: [usize; 6] = [30, 16, 7, 22, 8, 22];
+
+/// The statement table's minimum width of each column but the last. Amounts
+/// and fact IDs widen their column, never clipped or regrouped.
+const FINANCIAL_LINE_COLUMNS: [usize; 6] = [25, 25, 28, 14, 14, 31];
+
+/// `start..end` for a duration, `at <date>` for an instant.
+pub(crate) fn statement_period(period: &FinancialPeriod) -> String {
+    match (
+        period.period_start.as_deref(),
+        period.period_end.as_deref(),
+        period.as_of.as_deref(),
+    ) {
+        (None, None, Some(as_of)) => format!("at {as_of}"),
+        (None, None, None) => "n/a".to_owned(),
+        (start, end, _) => format!("{}..{}", start.unwrap_or(""), end.unwrap_or("")),
+    }
+}
+
+/// Each source's system and filing date, in the API's order.
+fn statement_sources(sources: &[FinancialSource]) -> String {
+    if sources.is_empty() {
+        return "n/a".to_owned();
+    }
+    sources
+        .iter()
+        .map(|source| format!("{} {}", source.source.system, or_na(&source.filed_on)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Where the value stands: `p.4` for a page region, `#ix.1.40` for an
+/// element ID; otherwise the recorded locator, or the evidence kind when it
+/// carries none this version reads.
+pub(crate) fn evidence_locator(evidence: &FinancialEvidenceReference) -> String {
+    if let Some(region) = evidence.region.as_ref() {
+        return format!("p.{}", region.page);
+    }
+    if let Some(element_id) = evidence.element_id.as_deref() {
+        return format!("#{element_id}");
+    }
+    if let Some(locator) = evidence.xpath.as_ref().or(evidence.pointer.as_ref()) {
+        return locator.clone();
+    }
+    if let (Some(table), Some(row), Some(column)) = (
+        evidence.table.as_deref(),
+        evidence.row.as_deref(),
+        evidence.column.as_deref(),
+    ) {
+        return format!("table {table} row {row} column {column}");
+    }
+    evidence.kind.clone()
+}
+
+/// `exact` for an exact value, else the XBRL decimals when known.
+pub(crate) fn accuracy_decimals(accuracy: &FinancialAccuracy) -> String {
+    if accuracy.exact {
+        "exact".to_owned()
+    } else {
+        accuracy
+            .decimals
+            .map(|decimals| decimals.to_string())
+            .unwrap_or_default()
+    }
+}
+
+/// A statement list row: ID, kind, scope, period, currency, the comparison
+/// period and the sources, as the list table prints them.
+pub(crate) fn financial_statement_row(item: &FinancialStatementSummary) -> [String; 7] {
+    let header = &item.header;
+    [
+        item.financial_id.to_string(),
+        header.kind.clone(),
+        header.reporting_scope.clone(),
+        statement_period(&header.period),
+        header.currency.clone(),
+        header
+            .comparative_period
+            .as_ref()
+            .map_or_else(|| "n/a".to_owned(), statement_period),
+        statement_sources(&item.sources),
+    ]
+}
+
+/// A line's own-period value as the exact decimal string served; a
+/// `conflicting` line without one prints `conflicting`, any other `n/a`.
+pub(crate) fn financial_line_value(line: &FinancialLineItem) -> &str {
+    match line.value.as_deref() {
+        Some(value) => value,
+        None if line.state == "conflicting" => "conflicting",
+        None => "n/a",
+    }
+}
+
+/// The value cell of a statement table, which has no state column: the
+/// line's value, then a state this version does not know in parentheses,
+/// as in `18420000 (restated)`.
+pub(crate) fn financial_line_cell(line: &FinancialLineItem) -> String {
+    let value = financial_line_value(line);
+    if line.state_is_known() {
+        value.to_owned()
+    } else {
+        format!("{value} ({})", line.state)
+    }
+}
+
+/// The comparison column's value as served, or `n/a`.
+pub(crate) fn financial_line_comparative(line: &FinancialLineItem) -> &str {
+    line.comparative
+        .as_ref()
+        .map_or("n/a", |comparative| comparative.value.as_str())
+}
+
+/// The line's fact, else the conflicting facts it names, else `n/a`.
+pub(crate) fn financial_line_facts(line: &FinancialLineItem) -> String {
+    match line.fact_id.as_ref() {
+        Some(fact_id) => fact_id.to_string(),
+        None if !line.conflicting_fact_ids.is_empty() => join_ids(&line.conflicting_fact_ids, ", "),
+        None => "n/a".to_owned(),
+    }
+}
+
+/// A financial fact's trace and value as key and value lines, after its
+/// identity and family.
+pub(crate) fn financial_fact_fields(trace: &FinancialFactTrace) -> Vec<(&'static str, String)> {
+    let value = &trace.value;
+    let mut fields = vec![
+        ("field", format!("{} {}", trace.field, trace.field_version)),
+        ("subject", trace.subject_id.to_string()),
+        ("assertion kind", trace.assertion_kind.clone()),
+        ("valid time", valid_time(&trace.valid_time)),
+        ("asserted at", trace.asserted_at.clone()),
+        ("status", trace.status.clone()),
+        ("amount", value.amount.clone()),
+        ("currency", value.currency.clone()),
+        ("accuracy basis", value.accuracy.basis.clone()),
+        ("decimals", or_na_text(accuracy_decimals(&value.accuracy))),
+        ("reporting scope", value.reporting_scope.clone()),
+    ];
+    if trace.statements.is_empty() {
+        fields.push(("statement", "n/a".to_owned()));
+    }
+    fields.extend(trace.statements.iter().map(|statement| {
+        (
+            "statement",
+            format!("{} {}", statement.financial_id, statement.column),
+        )
+    }));
+    fields
+}
+
+/// What an evidence entry's block says of its image: the planned
+/// representation (`facts get`), or the status alone (the terminal UI,
+/// which draws no image).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ImageLines {
+    Plan,
+    Status,
+}
+
+/// One evidence entry as key and value lines: the members every entry has,
+/// `n/a` where absent, then the members of its kind that it carries.
+pub(crate) fn financial_evidence_fields(
+    entry: &FinancialEvidenceEntry,
+    image_lines: ImageLines,
+) -> Vec<(&'static str, String)> {
+    let mut fields = vec![
+        ("evidence", entry.id.clone()),
+        ("role", entry.role.clone()),
+        ("kind", entry.kind.clone()),
+        ("source", entry.source.system.clone()),
+        ("observed at", entry.observed_at.clone()),
+        ("linked at", entry.linked_at.clone()),
+        ("document", entry.document_id.to_string()),
+        ("content SHA-256", text_or_na(&entry.content_sha256)),
+        ("licence", text_or_na(&entry.licence)),
+        ("attribution", text_or_na(&entry.attribution)),
+        ("display value", text_or_na(&entry.display_value)),
+        ("scale", entry.scale.to_string()),
+        ("negated", yes_no(entry.negated).to_owned()),
+        ("amount", entry.amount.clone()),
+        (
+            "decimals",
+            entry
+                .decimals
+                .map_or_else(|| "n/a".to_owned(), |decimals| decimals.to_string()),
+        ),
+        ("local name", entry.local_name.clone()),
+        (
+            "local name language",
+            text_or_na(&entry.local_name_language),
+        ),
+        ("local name source", entry.local_name_source.clone()),
+    ];
+    let present = [
+        ("section heading", &entry.section_heading),
+        ("period heading", &entry.period_heading),
+        ("unit text", &entry.unit_text),
+        ("text source", &entry.text_source),
+    ];
+    fields.extend(
+        present
+            .into_iter()
+            .filter_map(|(key, value)| value.clone().map(|value| (key, value))),
+    );
+    if let Some(count) = entry.page_count {
+        fields.push(("page count", count.to_string()));
+    }
+    fields.extend(entry.regions.iter().map(|region| {
+        (
+            "region",
+            format!(
+                "{} p.{} {}{}",
+                region.role,
+                region.page,
+                fraction_box(region.x, region.y, region.w, region.h),
+                rectangle_count(&region.rects)
+            ),
+        )
+    }));
+    fields.extend(entry.pages.iter().map(|page| {
+        let reading = page
+            .reading_rotation
+            .map(|rotation| format!(", reading rotation {rotation}"))
+            .unwrap_or_default();
+        (
+            "page size",
+            format!(
+                "p.{} {} x {} {}, rotation {}{reading}",
+                page.page, page.width, page.height, page.unit, page.rotation
+            ),
+        )
+    }));
+    if let Some(image) = entry.image.as_ref() {
+        fields.push(("image", image.status.clone()));
+        if image_lines == ImageLines::Plan {
+            fields.extend(evidence_image_plan(image));
+        }
+    }
+    let locators = [("element ID", &entry.element_id), ("XPath", &entry.xpath)];
+    fields.extend(
+        locators
+            .into_iter()
+            .filter_map(|(key, value)| value.clone().map(|value| (key, value))),
+    );
+    if let Some(hidden) = entry.hidden {
+        fields.push(("hidden", yes_no(hidden).to_owned()));
+    }
+    if let Some(line) = entry.source_line {
+        fields.push(("source line", line.to_string()));
+    }
+    let pointers = [
+        ("pointer", &entry.pointer),
+        ("table", &entry.table),
+        ("row", &entry.row),
+        ("column", &entry.column),
+    ];
+    fields.extend(
+        pointers
+            .into_iter()
+            .filter_map(|(key, value)| value.clone().map(|value| (key, value))),
+    );
+    fields
+}
+
+/// While the image is `available`: its planned representation, window and
+/// highlights.
+fn evidence_image_plan(image: &FactEvidenceImage) -> Vec<(&'static str, String)> {
+    let mut fields = Vec::new();
+    if let Some(media_type) = image.media_type.as_ref() {
+        fields.push(("image media type", media_type.clone()));
+    }
+    if let (Some(width), Some(height)) = (image.width, image.height) {
+        let ratio = image
+            .dpr
+            .map(|dpr| format!(" at dpr {dpr}"))
+            .unwrap_or_default();
+        let footer = image
+            .footer_height
+            .map(|footer| format!(", footer {footer} px"))
+            .unwrap_or_default();
+        fields.push((
+            "image size",
+            format!("{width} x {height} px{ratio}{footer}"),
+        ));
+    }
+    if let Some(max_dpr) = image.max_dpr {
+        fields.push(("image max dpr", max_dpr.to_string()));
+    }
+    if let Some(window) = image.window.as_ref() {
+        fields.push((
+            "image window",
+            format!(
+                "p.{} {}",
+                window.page,
+                fraction_box(window.x, window.y, window.w, window.h)
+            ),
+        ));
+    }
+    fields.extend(image.highlights.iter().map(|highlight| {
+        (
+            "image highlight",
+            format!(
+                "{} {}{}",
+                highlight.role,
+                fraction_box(highlight.x, highlight.y, highlight.w, highlight.h),
+                rectangle_count(&highlight.rects)
+            ),
+        )
+    }));
+    fields
+}
+
+fn text_or_na(value: &Option<String>) -> String {
+    or_na(value).to_owned()
+}
+
+/// The statement list's CSV columns; multi-value cells hold one entry per
+/// source, in the API's order, joined with `|`.
+const FINANCIAL_LIST_CSV_HEADERS: [&str; 17] = [
+    "financial_id",
+    "kind",
+    "reporting_scope",
+    "fiscal_year",
+    "fiscal_period",
+    "period_start",
+    "period_end",
+    "as_of",
+    "currency",
+    "accounting_standard",
+    "comparative_period_start",
+    "comparative_period_end",
+    "comparative_as_of",
+    "source_systems",
+    "document_ids",
+    "formats",
+    "filed_on",
+];
+
+/// `absent_reason`'s place in the statement's CSV columns, fixed because a
+/// column is only ever appended.
+const ABSENT_REASON_COLUMN: usize = 40;
+
+/// The statement's CSV columns: the header, then a `line` or `absent`
+/// record's own.
+const FINANCIAL_STATEMENT_CSV_HEADERS: [&str; 41] = [
+    "financial_id",
+    "kind",
+    "reporting_scope",
+    "fiscal_year",
+    "fiscal_period",
+    "period_start",
+    "period_end",
+    "as_of",
+    "currency",
+    "record",
+    "key",
+    "name",
+    "line_type",
+    "state",
+    "local_name",
+    "local_name_language",
+    "local_name_source",
+    "value",
+    "accuracy_basis",
+    "decimals",
+    "fact_id",
+    "evidence_id",
+    "evidence_kind",
+    "document_id",
+    "page",
+    "x",
+    "y",
+    "w",
+    "h",
+    "element_id",
+    "xpath",
+    "pointer",
+    "table",
+    "row",
+    "column",
+    "image_status",
+    "comparative_value",
+    "comparative_fact_id",
+    "comparative_evidence_id",
+    "conflicting_fact_ids",
+    "absent_reason",
+];
+
+/// `kind` through `currency`.
+fn statement_header_csv_fields(header: &FinancialStatementHeader) -> [String; 8] {
+    [
+        header.kind.clone(),
+        header.reporting_scope.clone(),
+        header
+            .fiscal_year
+            .map(|year| year.to_string())
+            .unwrap_or_default(),
+        header.fiscal_period.clone(),
+        text(&header.period.period_start),
+        text(&header.period.period_end),
+        text(&header.period.as_of),
+        header.currency.clone(),
+    ]
+}
+
+/// `record` through `conflicting_fact_ids`, and an empty `absent_reason`:
+/// the own-period value with its accuracy, fact and evidence locator, then
+/// the comparison column's value, fact and entry.
+fn financial_line_csv_fields(line: &FinancialLineItem) -> Vec<String> {
+    let evidence = line.evidence.as_ref();
+    let region = evidence.and_then(|evidence| evidence.region.as_ref());
+    let region_cell =
+        |cell: fn(&crate::client::FinancialRegion) -> String| region.map(cell).unwrap_or_default();
+    let evidence_cell = |cell: fn(&FinancialEvidenceReference) -> Option<String>| {
+        evidence.and_then(cell).unwrap_or_default()
+    };
+    let comparative = line.comparative.as_ref();
+    vec![
+        "line".to_owned(),
+        line.key.clone(),
+        line.name.clone(),
+        line.line_type.clone(),
+        line.state.clone(),
+        line.local_name.clone(),
+        text(&line.local_name_language),
+        line.local_name_source.clone(),
+        text(&line.value),
+        line.accuracy
+            .as_ref()
+            .map(|accuracy| accuracy.basis.clone())
+            .unwrap_or_default(),
+        line.accuracy
+            .as_ref()
+            .map(accuracy_decimals)
+            .unwrap_or_default(),
+        line.fact_id
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_default(),
+        evidence_cell(|evidence| Some(evidence.id.clone())),
+        evidence_cell(|evidence| Some(evidence.kind.clone())),
+        evidence_cell(|evidence| Some(evidence.document_id.to_string())),
+        region_cell(|region| region.page.to_string()),
+        region_cell(|region| region.x.to_string()),
+        region_cell(|region| region.y.to_string()),
+        region_cell(|region| region.w.to_string()),
+        region_cell(|region| region.h.to_string()),
+        evidence_cell(|evidence| evidence.element_id.clone()),
+        evidence_cell(|evidence| evidence.xpath.clone()),
+        evidence_cell(|evidence| evidence.pointer.clone()),
+        evidence_cell(|evidence| evidence.table.clone()),
+        evidence_cell(|evidence| evidence.row.clone()),
+        evidence_cell(|evidence| evidence.column.clone()),
+        evidence_cell(|evidence| evidence.image.as_ref().map(|image| image.status.clone())),
+        comparative
+            .map(|comparative| comparative.value.clone())
+            .unwrap_or_default(),
+        comparative
+            .map(|comparative| comparative.fact_id.to_string())
+            .unwrap_or_default(),
+        comparative
+            .map(|comparative| comparative.evidence.id.clone())
+            .unwrap_or_default(),
+        join_ids(&line.conflicting_fact_ids, "|"),
+        String::new(),
+    ]
+}
+
+/// The CSV columns of every `facts get` answer, whatever its family: the
+/// first 53 are those of the relationship and ownership families, then the
+/// value and statement columns of a financial `fact` record and the entry
+/// columns of a financial `evidence` record, empty on every other record. A
+/// column is only ever appended.
+const FACT_CSV_HEADERS: [&str; 78] = [
     "fact_id",
     "record",
     "lifecycle",
@@ -1565,11 +2555,46 @@ const FACT_CSV_HEADERS: [&str; 53] = [
     "evidence_source_system",
     "evidence_observed_at",
     "evidence_linked_at",
+    "amount",
+    "currency",
+    "accuracy_basis",
+    "decimals",
+    "reporting_scope",
+    "statement_ids",
+    "evidence_id",
+    "evidence_kind",
+    "evidence_document_id",
+    "evidence_display_value",
+    "evidence_scale",
+    "evidence_negated",
+    "evidence_amount",
+    "evidence_decimals",
+    "evidence_local_name",
+    "evidence_local_name_source",
+    "evidence_section_heading",
+    "evidence_element_id",
+    "evidence_xpath",
+    "evidence_pointer",
+    "evidence_table",
+    "evidence_row",
+    "evidence_column",
+    "evidence_page",
+    "evidence_image_status",
 ];
 
 /// Writes `values` into `record` from the named column onwards.
 fn fill_fact_csv(record: &mut [String], column: &str, values: impl IntoIterator<Item = String>) {
-    let start = FACT_CSV_HEADERS
+    fill_csv_columns(&FACT_CSV_HEADERS, record, column, values);
+}
+
+/// Writes `values` into `record` from the column `headers` names onwards.
+fn fill_csv_columns(
+    headers: &[&str],
+    record: &mut [String],
+    column: &str,
+    values: impl IntoIterator<Item = String>,
+) {
+    let start = headers
         .iter()
         .position(|header| *header == column)
         .expect("a fact CSV column");
@@ -1578,16 +2603,51 @@ fn fill_fact_csv(record: &mut [String], column: &str, values: impl IntoIterator<
     }
 }
 
-fn fact_family(assertion: &FactAssertion) -> &'static str {
+fn fact_family(assertion: &FactAssertion, raw: &Value) -> String {
     match assertion {
-        FactAssertion::Relationship { .. } => "relationship",
-        FactAssertion::Ownership { .. } => "ownership",
+        FactAssertion::Relationship { .. } => "relationship".to_owned(),
+        FactAssertion::Ownership { .. } => "ownership".to_owned(),
+        FactAssertion::Financial(_) => "financial".to_owned(),
+        FactAssertion::Unknown => served_family(raw),
     }
+}
+
+/// `x … y … w … h …` as served.
+fn fraction_box(x: f64, y: f64, w: f64, h: f64) -> String {
+    format!("x {x} y {y} w {w} h {h}")
+}
+
+/// `, N rectangles` for a role printed as two or more rectangles.
+fn rectangle_count(rects: &[EvidenceRect]) -> String {
+    if rects.is_empty() {
+        String::new()
+    } else {
+        format!(", {} rectangles", rects.len())
+    }
+}
+
+fn or_na_text(value: String) -> String {
+    if value.is_empty() {
+        "n/a".to_owned()
+    } else {
+        value
+    }
+}
+
+/// The `family` of the fact response as served: its text, or the JSON of a
+/// tag that is not a string.
+fn served_family(raw: &Value) -> String {
+    let family = raw
+        .pointer("/data/assertion/family")
+        .unwrap_or(&Value::Null);
+    family
+        .as_str()
+        .map_or_else(|| family.to_string(), str::to_owned)
 }
 
 /// Why a fact served no assertion: only an `active` or `redirected` fact
 /// carries one.
-fn withheld_assertion(lifecycle: &str) -> &'static str {
+pub(crate) fn withheld_assertion(lifecycle: &str) -> &'static str {
     match lifecycle {
         "restricted" => "not served: the fact is restricted",
         "split" => "not served: the fact was split; read each successor",
@@ -1792,6 +2852,17 @@ fn holding_csv_fields(holding: &OwnershipHolding) -> [String; 10] {
     ]
 }
 
+/// The error of a JSON write: an I/O failure keeps the mapping of every
+/// other write, so a closed pipe exits 0; anything else is an encoding
+/// failure.
+fn json_write_error(error: serde_json::Error) -> CgdError {
+    if error.is_io() {
+        CgdError::from(std::io::Error::from(error))
+    } else {
+        CgdError::Internal(format!("cannot encode JSON output: {error}"))
+    }
+}
+
 fn envelope_data(raw: &Value) -> Result<&Value, CgdError> {
     raw.get("data")
         .ok_or_else(|| CgdError::Decode("API envelope is missing its data member".to_owned()))
@@ -1899,7 +2970,7 @@ fn write_csv_record<W: Write, T: AsRef<str>>(
 ) -> Result<(), CgdError> {
     for cell in record {
         if terminal {
-            csv.write_field(escape_terminal_controls(cell.as_ref()))?;
+            csv.write_field(escape_terminal_text(cell.as_ref()))?;
         } else {
             csv.write_field(cell.as_ref())?;
         }
@@ -2085,5 +3156,56 @@ mod tests {
             .resolution(&resource, &raw)
             .unwrap();
         assert!(quiet.is_empty());
+    }
+
+    /// `absent_reason` keeps its index whatever is appended after it, and an
+    /// absent record fills it there and leaves every later column empty.
+    /// A financial fact's CSV keeps the 53 columns of every fact in their
+    /// positions and only appends.
+    #[test]
+    fn financial_fact_columns_keep_the_fact_columns_in_their_positions() {
+        // The 53 columns every `facts get` CSV had before the financial
+        // family, in their order.
+        let first = "fact_id,record,lifecycle,successor_ids,family,field,field_version,subject_id,assertion_kind,valid_time_kind,valid_from,valid_to,asserted_at,status,unit_record_state,unit_id,unit_name,unit_namespace,unit_number,interest_type,holder_type,holder_record_state,holder_id,holder_name,holder_namespace,holder_number,holder_date_of_birth,holder_nationalities,holder_residence_country,ownership_percent,ownership_percent_min,ownership_percent_max,voting_percent,voting_percent_min,voting_percent_max,is_direct,control_basis,binding_rule,binding_rule_version,binding_namespace,binding_number,stated_name,stated_country,stated_register_label,stated_number,event_type,event_effective_at,event_related_fact_id,event_reason,evidence_role,evidence_source_system,evidence_observed_at,evidence_linked_at";
+        assert_eq!(FACT_CSV_HEADERS[..53], first.split(',').collect::<Vec<_>>());
+        assert_eq!(FACT_CSV_HEADERS[53], "amount");
+        assert_eq!(FACT_CSV_HEADERS[77], "evidence_image_status");
+    }
+
+    #[test]
+    fn absent_reason_stands_at_its_fixed_column() {
+        assert_eq!(
+            FINANCIAL_STATEMENT_CSV_HEADERS[ABSENT_REASON_COLUMN],
+            "absent_reason"
+        );
+        let raw = json!({"data": {
+            "id": "fin_1wyzs612stap7h8rxj62kdtn2v", "object": "financial_statement",
+            "lifecycle": {"status": "active"},
+            "company_id": "co_014d2pf2dbsqqg28t5cy4tqkff",
+            "kind": "balance_sheet", "reporting_scope": "company",
+            "fiscal_year": 2025, "fiscal_period": "FY", "as_of": "2025-12-31", "currency": "EUR",
+            "sources": [{"document_id": "doc_014d2pf2dbsqqg28t5cy4tqkff",
+                "source": {"system": "prh"}, "format": "pdf"}],
+            "line_items": [{"key": "total_equity", "name": "Total equity", "line_type": "total",
+                "state": "conflicting", "local_name": "total_equity", "local_name_source": "key"}],
+            "absent_line_items": [{"key": "cash_and_cash_equivalents",
+                "name": "Cash and cash equivalents", "reason": "not_found"}]
+        }});
+        let statement: FinancialStatementResource =
+            serde_json::from_value(raw["data"].clone()).unwrap();
+        let mut bytes = Vec::new();
+        Renderer::new(&mut bytes, OutputFormat::Csv, false)
+            .financial_statement(&statement, &raw)
+            .unwrap();
+        let mut reader = csv::Reader::from_reader(bytes.as_slice());
+        let records = reader.records().collect::<Result<Vec<_>, _>>().unwrap();
+        let absent = &records[1];
+        assert_eq!(&absent[9], "absent");
+        assert_eq!(absent.len(), FINANCIAL_STATEMENT_CSV_HEADERS.len());
+        assert_eq!(&absent[ABSENT_REASON_COLUMN], "not_found");
+        assert!(absent
+            .iter()
+            .skip(ABSENT_REASON_COLUMN + 1)
+            .all(str::is_empty));
     }
 }

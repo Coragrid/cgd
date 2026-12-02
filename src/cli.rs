@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 
@@ -78,7 +80,9 @@ pub enum Command {
     Resolve(ResolveArgs),
     /// Search and retrieve canonical companies.
     Companies(CompaniesCommand),
-    /// Trace relationship and ownership facts to their evidence.
+    /// Read a company's financial statements and their lines.
+    Financials(FinancialsCommand),
+    /// Trace relationship, ownership and financial facts to their evidence.
     Facts(FactsCommand),
     /// Inspect rights-qualified source document metadata.
     Documents(DocumentsCommand),
@@ -265,6 +269,68 @@ pub struct CompanyRelationshipsArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct FinancialsCommand {
+    #[command(subcommand)]
+    pub command: FinancialsSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum FinancialsSubcommand {
+    /// List a company's financial statements, newest first.
+    ///
+    /// One brief item per statement: its kind, reporting scope, fiscal year
+    /// and period, currency, comparison period and the documents it was read
+    /// from; no line and no value. One page with no cursor: the filters reach
+    /// every statement. Statements whose sources are not cleared for values
+    /// are left out and counted on stderr. Requires companies:read and
+    /// financials:read.
+    List(FinancialListArgs),
+    /// Get one financial statement by permanent fin_ identifier.
+    ///
+    /// The statement's header and sources, then its lines in Coragrid's
+    /// order: each key with its wording as filed, its value as an exact
+    /// decimal string in the statement's currency, the comparison column's
+    /// value, the fact that asserts it and where it stands in the filed
+    /// document; a conflicting line has no value; then the keys the filing
+    /// provably does not state. Requires companies:read and financials:read.
+    Get(FinancialGetArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct FinancialListArgs {
+    /// Permanent Coragrid company ID.
+    pub company_id: String,
+
+    /// Statement kind, such as income_statement or balance_sheet. The API
+    /// refuses a kind it does not serve.
+    #[arg(long, value_name = "KIND")]
+    pub kind: Option<String>,
+
+    /// Reporting scope: company (the legal entity's own statements) or group
+    /// (consolidated statements).
+    #[arg(long, value_enum)]
+    pub reporting_scope: Option<ReportingScopeArg>,
+
+    /// Earliest fiscal year, inclusive, from 1800 to 3000.
+    #[arg(long, value_name = "YEAR", value_parser = clap::value_parser!(i32).range(1800..=3000))]
+    pub fiscal_year_from: Option<i32>,
+
+    /// Latest fiscal year, inclusive, from 1800 to 3000.
+    #[arg(long, value_name = "YEAR", value_parser = clap::value_parser!(i32).range(1800..=3000))]
+    pub fiscal_year_to: Option<i32>,
+
+    /// Maximum statements to return.
+    #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u16).range(1..=200))]
+    pub limit: u16,
+}
+
+#[derive(Debug, Args)]
+pub struct FinancialGetArgs {
+    /// Permanent Coragrid financial statement ID.
+    pub financial_id: String,
+}
+
+#[derive(Debug, Args)]
 pub struct FactsCommand {
     #[command(subcommand)]
     pub command: FactsSubcommand,
@@ -276,17 +342,77 @@ pub enum FactsSubcommand {
     ///
     /// The fact's identity and lifecycle and, while it is visible, its
     /// assertion: status, value, binding and statement as written, events
-    /// and evidence. A restricted, split or tombstoned fact is its identity
-    /// alone. Requires facts:read and companies:read, and ownership:read for
-    /// an ownership fact; a fact the credential may not read answers as an
-    /// unknown ID.
+    /// and evidence. A financial fact has no events: it prints its amount,
+    /// the statements that show it, and each evidence entry with the value
+    /// as printed and where it stands in the filed document. A restricted,
+    /// split or tombstoned fact is its identity alone. Requires facts:read
+    /// and companies:read, with ownership:read for an ownership fact and
+    /// financials:read for a financial fact; a fact the credential may not
+    /// read answers as an unknown ID.
     Get(FactGetArgs),
+    /// Save the image of one PDF evidence entry of a financial fact.
+    ///
+    /// A PNG of about one page of the filed document around the value, the
+    /// value outlined, with an attribution footer; never the document. The
+    /// bytes are written to <PATH>.partial and published at <PATH> only when
+    /// their SHA-256 equals the response's ETag; an existing file is
+    /// replaced only with --force. With a file, stdout is the record of the
+    /// saved file; with --out -, stdout is the PNG alone and must not be a
+    /// terminal. Requires facts:read, companies:read, financials:read and
+    /// evidence:images.
+    EvidenceImage(FactEvidenceImageArgs),
 }
 
 #[derive(Debug, Args)]
 pub struct FactGetArgs {
     /// Permanent Coragrid fact ID.
     pub fact_id: String,
+}
+
+#[derive(Debug, Args)]
+pub struct FactEvidenceImageArgs {
+    /// Permanent Coragrid fact ID.
+    pub fact_id: String,
+
+    /// The evidence entry's ID, as the fact's evidence or a statement line
+    /// names it.
+    pub evidence_id: String,
+
+    /// The file to write, or - for stdout. No file name is taken from the
+    /// server.
+    #[arg(long, value_name = "PATH")]
+    pub out: PathBuf,
+
+    /// Replace an existing regular file or symbolic link at --out.
+    #[arg(long)]
+    pub force: bool,
+
+    /// Outline the value (box) or draw nothing (none). Without it, the API
+    /// outlines the value.
+    #[arg(long, value_enum)]
+    pub highlight: Option<HighlightArg>,
+
+    /// The pixel ratio asked for, an upper bound: 1, 2 or 3. A page stored
+    /// at a lower ratio is served at its own.
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=3))]
+    pub dpr: Option<u8>,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum HighlightArg {
+    Box,
+    #[value(name = "none")]
+    Off,
+}
+
+impl HighlightArg {
+    /// The API's value.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Box => "box",
+            Self::Off => "none",
+        }
+    }
 }
 
 #[derive(Debug, Args)]

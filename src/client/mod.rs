@@ -2,7 +2,7 @@ mod models;
 mod transport;
 
 pub use models::*;
-pub use transport::{ApiResponse, CoragridClient};
+pub use transport::{ApiResponse, ByteSink, CoragridClient, EvidenceImageQuery, RefusalObserver};
 
 #[cfg(test)]
 pub(crate) const TEST_DOCUMENT_METADATA: &str = r#"{

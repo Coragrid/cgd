@@ -1,11 +1,25 @@
 name: Release
 
-# Publishes the crates.io package of a release tag vX.Y.Z. A tag push starts
-# it; to recover a missing run, dispatch it at the tag:
+# Publishes a release tag vX.Y.Z. A tag push starts it; to recover a missing
+# run, dispatch it at the tag:
 #   gh workflow run release.yml -R coragrid/cgd --ref vX.Y.Z
 # `preflight` builds and verifies the package and shows its checksum. The
 # owner approves `crates-io` after a successful Public qualification run on
 # the same commit; it uploads only the package with that checksum.
+#
+# The release archives: `build` compiles the executable of each target and
+# `sbom` writes the SBOMs and third-party notices from the source package.
+# The sign jobs wait for approval in `release-signing`, then sign the macOS
+# and Windows executables, or pass them through without a publisher signature
+# while their signing policy allows it and no signing configuration exists.
+# `package` packs and smoke-tests each archive, `assemble` checks them,
+# writes the manifest and SHA256SUMS and shows them in its summary.
+# `publish` waits for approval in `github-release`, attests and uploads them
+# to the tag's existing Release, never replacing an asset, and `verify`
+# installs each published archive from the Release on a clean runner.
+# x86_64-apple-darwin is best effort until `assemble`: its legs may fail and
+# the release then has no archive for it; once listed, it is verified like
+# every other target.
 
 on:
   push:
@@ -128,13 +142,15 @@ jobs:
     name: Publish to crates.io
     needs: preflight
     # crates.io receives only the versions the owner approved for it, so far
-    # 0.3.1; another version needs that decision and a reviewed change here.
+    # 0.3.1 and 0.4.0; another version needs that decision and a reviewed
+    # change here.
     if: >-
       ${{ github.repository == 'coragrid/cgd'
       && startsWith(github.ref, 'refs/tags/v')
       && (github.event_name == 'workflow_dispatch'
       || (github.event_name == 'push' && !github.event.deleted))
-      && needs.preflight.outputs.version == '0.3.1' }}
+      && (needs.preflight.outputs.version == '0.3.1'
+      || needs.preflight.outputs.version == '0.4.0') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment: crates-io
@@ -235,3 +251,909 @@ jobs:
           done
           echo "::error::crates.io does not serve cgd ${VERSION} with SHA-256 ${CHECKSUM}"
           exit 1
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: preflight
+    strategy:
+      fail-fast: false
+      matrix:
+        # One native runner per target. `source` is the job whose executable
+        # goes into the archive.
+        include: &targets
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+            required: true
+            source: build
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+            required: true
+            source: build
+          - target: aarch64-apple-darwin
+            runner: macos-15
+            required: true
+            source: sign-macos
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+            required: false
+            source: sign-macos
+          - target: x86_64-pc-windows-msvc
+            runner: windows-2025
+            required: true
+            source: sign-windows
+    runs-on: ${{ matrix.runner }}
+    continue-on-error: ${{ !matrix.required }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    # Each leg sets only the outputs of its own target.
+    outputs:
+      sha256-x86_64-unknown-linux-gnu: ${{ steps.executable.outputs.sha256-x86_64-unknown-linux-gnu }}
+      sha256-aarch64-unknown-linux-gnu: ${{ steps.executable.outputs.sha256-aarch64-unknown-linux-gnu }}
+      sha256-aarch64-apple-darwin: ${{ steps.executable.outputs.sha256-aarch64-apple-darwin }}
+      sha256-x86_64-apple-darwin: ${{ steps.executable.outputs.sha256-x86_64-apple-darwin }}
+      sha256-x86_64-pc-windows-msvc: ${{ steps.executable.outputs.sha256-x86_64-pc-windows-msvc }}
+      runtime-x86_64-unknown-linux-gnu: ${{ steps.executable.outputs.runtime-x86_64-unknown-linux-gnu }}
+      runtime-aarch64-unknown-linux-gnu: ${{ steps.executable.outputs.runtime-aarch64-unknown-linux-gnu }}
+      runtime-aarch64-apple-darwin: ${{ steps.executable.outputs.runtime-aarch64-apple-darwin }}
+      runtime-x86_64-apple-darwin: ${{ steps.executable.outputs.runtime-x86_64-apple-darwin }}
+      runtime-x86_64-pc-windows-msvc: ${{ steps.executable.outputs.runtime-x86_64-pc-windows-msvc }}
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - name: Check out the approved commit
+        # actions/checkout v7.0.0
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          ref: ${{ needs.preflight.outputs.commit }}
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal
+          echo "RUSTUP_TOOLCHAIN=${RUST_TOOLCHAIN}" >>"${GITHUB_ENV}"
+
+      - name: Install pinned Zig
+        if: ${{ runner.os == 'Linux' }}
+        # mlugg/setup-zig v2.2.1
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
+        with:
+          version: 0.16.0
+
+      - name: Install pinned cargo-zigbuild
+        if: ${{ runner.os == 'Linux' }}
+        # taiki-e/install-action v2.90.11
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83
+        with:
+          tool: cargo-zigbuild@0.23.0
+
+      - name: Build the executable
+        if: ${{ runner.os != 'Windows' }}
+        shell: bash
+        run: bash packaging/archive.sh build "${TARGET}" "${RUNNER_TEMP}/build"
+
+      - name: Build the executable
+        if: ${{ runner.os == 'Windows' }}
+        shell: pwsh
+        run: pwsh -File packaging/archive.ps1 build $env:TARGET "$env:RUNNER_TEMP/build"
+
+      # Git Bash on Windows: the native jq.exe ends lines with CR LF unless
+      # given --binary, which jq 1.7 rejects on other systems; hashing stdin
+      # keeps a Windows path out of the digest line.
+      - name: Record the executable
+        id: executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          jq=(jq)
+          [[ ${RUNNER_OS} != Windows ]] || jq+=(--binary)
+          executable="$(ls "${RUNNER_TEMP}"/build/cgd*)"
+          digest="$({ sha256sum <"${executable}" || shasum -a 256 <"${executable}"; } | cut -d ' ' -f 1)"
+          echo "sha256-${TARGET}=${digest}" >>"${GITHUB_OUTPUT}"
+          echo "runtime-${TARGET}=$("${jq[@]}" -c . "${RUNNER_TEMP}/build/runtime.json")" >>"${GITHUB_OUTPUT}"
+          echo "${TARGET}: $(basename "${executable}") SHA-256 ${digest}" >>"${GITHUB_STEP_SUMMARY}"
+
+      # The artifacts of this run live as long as a job can wait for an
+      # Environment's approval (30 days), so a failed later job can be re-run
+      # with the same bytes until then.
+      - name: Keep the executable
+        # actions/upload-artifact v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: build-${{ matrix.target }}
+          path: ${{ runner.temp }}/build/
+          if-no-files-found: error
+          retention-days: 30
+
+  sbom:
+    name: SBOMs and third-party notices
+    needs: preflight
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the approved commit
+        # actions/checkout v7.0.0
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          ref: ${{ needs.preflight.outputs.commit }}
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain
+        run: |
+          rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal
+          echo "RUSTUP_TOOLCHAIN=${RUST_TOOLCHAIN}" >>"${GITHUB_ENV}"
+
+      - name: Install the pinned CycloneDX generator
+        run: bash packaging/install-cargo-cyclonedx.sh "${RUNNER_TEMP}/cargo-cyclonedx" >>"${GITHUB_PATH}"
+
+      # Each target's notices must list exactly the packages of its SBOM.
+      - name: Generate the SBOMs and the third-party notices of every target
+        run: |
+          set -euo pipefail
+          SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)"
+          export SOURCE_DATE_EPOCH
+          bash packaging/generate-sbom.sh "${RUNNER_TEMP}/sbom" \
+            x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu \
+            aarch64-apple-darwin x86_64-apple-darwin x86_64-pc-windows-msvc
+
+      - name: Keep the SBOMs and notices
+        # actions/upload-artifact v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: sbom
+          path: ${{ runner.temp }}/sbom/
+          if-no-files-found: error
+          retention-days: 30
+
+  # Developer ID signing and notarization, following Apple's "Customizing the
+  # notarization workflow" and GitHub's "Installing an Apple certificate on
+  # macOS runners". The job builds nothing and never runs cgd.
+  sign-macos:
+    name: Sign (${{ matrix.target }})
+    needs: [preflight, build]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            required: true
+          - target: x86_64-apple-darwin
+            required: false
+    runs-on: macos-15
+    continue-on-error: ${{ !matrix.required }}
+    timeout-minutes: 60
+    environment: release-signing
+    permissions:
+      contents: read
+    outputs:
+      sha256-aarch64-apple-darwin: ${{ steps.result.outputs.sha256-aarch64-apple-darwin }}
+      sha256-x86_64-apple-darwin: ${{ steps.result.outputs.sha256-x86_64-apple-darwin }}
+      signature-aarch64-apple-darwin: ${{ steps.result.outputs.signature-aarch64-apple-darwin }}
+      signature-x86_64-apple-darwin: ${{ steps.result.outputs.signature-x86_64-apple-darwin }}
+    env:
+      TARGET: ${{ matrix.target }}
+      # when-configured: sign when the Environment has the complete signing
+      # configuration, pass the executable through without a publisher
+      # signature when it has none, fail when it has part. required: sign or
+      # fail.
+      SIGNING_POLICY: when-configured
+    steps:
+      - name: Check out the approved commit
+        # actions/checkout v7.0.0
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          ref: ${{ needs.preflight.outputs.commit }}
+          persist-credentials: false
+
+      - name: Download the executable
+        # actions/download-artifact v8.0.2
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: build-${{ matrix.target }}
+          path: ${{ runner.temp }}/build
+
+      - name: Check the executable
+        shell: bash
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          expected="$(jq -r --arg key "sha256-${TARGET}" '.build.outputs[$key] // ""' <<<"${NEEDS}")"
+          actual="$(shasum -a 256 "${RUNNER_TEMP}/build/cgd" | cut -d ' ' -f 1)"
+          [[ -n ${expected} && ${actual} == "${expected}" ]] ||
+            { echo "::error::the executable has SHA-256 ${actual}, build recorded ${expected}"; exit 1; }
+
+      - name: Decide whether to sign
+        id: decision
+        shell: bash
+        env:
+          CERTIFICATE: ${{ secrets.APPLE_DEVELOPER_ID_CERTIFICATE != '' }}
+          CERTIFICATE_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_CERTIFICATE_PASSWORD != '' }}
+          NOTARY_KEY: ${{ secrets.APPLE_NOTARY_API_KEY != '' }}
+          NOTARY_KEY_ID: ${{ vars.APPLE_NOTARY_KEY_ID != '' }}
+          NOTARY_ISSUER_ID: ${{ vars.APPLE_NOTARY_ISSUER_ID != '' }}
+          TEAM_ID: ${{ vars.APPLE_TEAM_ID != '' }}
+        run: >-
+          python3 .github/release-assets.py signing-decision "${SIGNING_POLICY}"
+          "APPLE_DEVELOPER_ID_CERTIFICATE=${CERTIFICATE}"
+          "APPLE_DEVELOPER_ID_CERTIFICATE_PASSWORD=${CERTIFICATE_PASSWORD}"
+          "APPLE_NOTARY_API_KEY=${NOTARY_KEY}"
+          "APPLE_NOTARY_KEY_ID=${NOTARY_KEY_ID}"
+          "APPLE_NOTARY_ISSUER_ID=${NOTARY_ISSUER_ID}"
+          "APPLE_TEAM_ID=${TEAM_ID}"
+          | tee -a "${GITHUB_OUTPUT}"
+
+      - name: Sign and notarize with Developer ID
+        if: ${{ steps.decision.outputs.action == 'sign' }}
+        id: sign
+        shell: bash
+        env:
+          CERTIFICATE: ${{ secrets.APPLE_DEVELOPER_ID_CERTIFICATE }}
+          CERTIFICATE_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_CERTIFICATE_PASSWORD }}
+          NOTARY_KEY: ${{ secrets.APPLE_NOTARY_API_KEY }}
+          NOTARY_KEY_ID: ${{ vars.APPLE_NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ vars.APPLE_NOTARY_ISSUER_ID }}
+          TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+        # The temporary keychain setup adapts the six security commands in GitHub Docs,
+        # "Installing an Apple certificate on macOS runners for Xcode development".
+        # This workflow generates a keychain password, restricts certificate access
+        # to codesign and signs the CLI without installing a provisioning profile.
+        # https://github.com/github/docs/blob/eb2608ef397a69f955fcc047137497cfd7336f1c/content/actions/how-tos/deploy/deploy-to-third-party-platforms/sign-xcode-applications.md#L103-L111
+        # The guide is licensed under CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/).
+        # The code sample is used under the following MIT license.
+        #
+        # MIT License
+        #
+        # Copyright 2026 GitHub
+        #
+        # Permission is hereby granted, free of charge, to any person obtaining a copy
+        # of this software and associated documentation files (the "Software"), to deal
+        # in the Software without restriction, including without limitation the rights
+        # to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+        # copies of the Software, and to permit persons to whom the Software is
+        # furnished to do so, subject to the following conditions:
+        #
+        # The above copyright notice and this permission notice shall be included in all
+        # copies or substantial portions of the Software.
+        #
+        # THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+        # IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+        # FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+        # AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+        # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+        # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+        # SOFTWARE.
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*"; exit 1; }
+          umask 077
+          keychain="${RUNNER_TEMP}/signing.keychain-db"
+          password="$(openssl rand -hex 24)"
+          printf '%s' "${CERTIFICATE}" | base64 --decode -o "${RUNNER_TEMP}/certificate.p12"
+          printf '%s' "${NOTARY_KEY}" >"${RUNNER_TEMP}/notary-key.p8"
+          security create-keychain -p "${password}" "${keychain}"
+          security set-keychain-settings -lut 21600 "${keychain}"
+          security unlock-keychain -p "${password}" "${keychain}"
+          security import "${RUNNER_TEMP}/certificate.p12" -k "${keychain}" -f pkcs12 \
+            -P "${CERTIFICATE_PASSWORD}" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${password}" "${keychain}" >/dev/null
+          security list-keychains -d user -s "${keychain}"
+          rm -f "${RUNNER_TEMP}/certificate.p12"
+
+          # The one Developer ID Application identity of the expected team.
+          identities="$(security find-identity -v -p codesigning "${keychain}" |
+            awk -v suffix="(${TEAM_ID})\"" 'index($0, "\"Developer ID Application: ") &&
+              substr($0, length($0) - length(suffix) + 1) == suffix {print $2}')"
+          [[ -n ${identities} && $(wc -l <<<"${identities}") -eq 1 ]] ||
+            fail "the certificate holds no single Developer ID Application identity of team ${TEAM_ID}"
+
+          binary="${RUNNER_TEMP}/build/cgd"
+          codesign --force --sign "${identities}" --keychain "${keychain}" \
+            --options runtime --timestamp "${binary}"
+          ditto -c -k --keepParent "${binary}" "${RUNNER_TEMP}/notarize.zip"
+          xcrun notarytool submit "${RUNNER_TEMP}/notarize.zip" --key "${RUNNER_TEMP}/notary-key.p8" \
+            --key-id "${NOTARY_KEY_ID}" --issuer "${NOTARY_ISSUER_ID}" \
+            --wait --timeout 30m --output-format json >"${RUNNER_TEMP}/notary.json" || true
+          submission="$(jq -r '.id // ""' "${RUNNER_TEMP}/notary.json")"
+          status="$(jq -r '.status // ""' "${RUNNER_TEMP}/notary.json")"
+          if [[ ${status} != Accepted ]]; then
+            if [[ -n ${submission} ]]; then
+              xcrun notarytool log "${submission}" --key "${RUNNER_TEMP}/notary-key.p8" \
+                --key-id "${NOTARY_KEY_ID}" --issuer "${NOTARY_ISSUER_ID}" || true
+            fi
+            fail "notarization ${submission:-(not submitted)} ended with status ${status:-(none)}"
+          fi
+          echo "submission=${submission}" >>"${GITHUB_OUTPUT}"
+
+      # Also after a failure. A keychain that setup never created is fine; one
+      # that is still present after the deletion fails the job.
+      - name: Remove the signing keychain and key
+        if: ${{ always() && steps.decision.outputs.action == 'sign' }}
+        shell: bash
+        run: |
+          set -uo pipefail
+          keychain="${RUNNER_TEMP}/signing.keychain-db"
+          rm -f "${RUNNER_TEMP}/certificate.p12" "${RUNNER_TEMP}/notary-key.p8"
+          if [[ -e ${keychain} ]]; then
+            security delete-keychain "${keychain}" || true
+          fi
+          if [[ -e ${keychain} ]]; then
+            echo "::error::the signing keychain ${keychain} is still present"
+            exit 1
+          fi
+
+      - name: Verify the publisher signature
+        id: result
+        shell: bash
+        env:
+          ACTION: ${{ steps.decision.outputs.action }}
+          REASON: ${{ steps.decision.outputs.reason }}
+          SUBMISSION: ${{ steps.sign.outputs.submission }}
+          TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*"; exit 1; }
+          binary="${RUNNER_TEMP}/build/cgd"
+          details="$(codesign --display --verbose=2 "${binary}" 2>&1 || true)"
+          if [[ ${ACTION} == sign ]]; then
+            codesign --verify --strict --verbose=2 "${binary}"
+            signer="$(sed -n 's/^Authority=//p' <<<"${details}" | head -n 1)"
+            [[ $(sed -n 's/^TeamIdentifier=//p' <<<"${details}") == "${TEAM_ID}" &&
+              ${signer} == "Developer ID Application: "*"(${TEAM_ID})" ]] ||
+              fail "the executable is not signed by Developer ID team ${TEAM_ID}"
+            grep -q '^Timestamp=' <<<"${details}" || fail "the signature has no secure timestamp"
+            grep -q 'flags=.*runtime' <<<"${details}" || fail "the signature lacks the hardened runtime"
+            signature="$(jq -nc --arg signer "${signer}" --arg team "${TEAM_ID}" --arg notarization "${SUBMISSION}" \
+              '{state: "signed", signer: $signer, team: $team, notarization: $notarization}')"
+          else
+            # No Developer ID signature. An arm64 executable keeps the linker's
+            # ad-hoc signature, which names no authority.
+            ! grep -q '^Authority=' <<<"${details}" || fail "a pass-through executable carries a Developer ID signature"
+            signature="$(jq -nc --arg reason "${REASON}" '{state: "none", reason: $reason}')"
+          fi
+          echo "sha256-${TARGET}=$(shasum -a 256 "${binary}" | cut -d ' ' -f 1)" >>"${GITHUB_OUTPUT}"
+          echo "signature-${TARGET}=${signature}" >>"${GITHUB_OUTPUT}"
+          echo "${TARGET}: ${signature}" >>"${GITHUB_STEP_SUMMARY}"
+
+      - name: Keep the executable
+        # actions/upload-artifact v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: signed-${{ matrix.target }}
+          path: ${{ runner.temp }}/build/cgd
+          if-no-files-found: error
+          retention-days: 30
+
+  # Azure Artifact Signing through GitHub OIDC, following the
+  # Azure/artifact-signing-action README and its docs/OIDC.md. No secret is
+  # stored. The job builds nothing and never runs cgd.
+  sign-windows:
+    name: Sign (x86_64-pc-windows-msvc)
+    needs: [preflight, build]
+    runs-on: windows-2025
+    timeout-minutes: 30
+    environment: release-signing
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      sha256-x86_64-pc-windows-msvc: ${{ steps.result.outputs.sha256-x86_64-pc-windows-msvc }}
+      signature-x86_64-pc-windows-msvc: ${{ steps.result.outputs.signature-x86_64-pc-windows-msvc }}
+    env:
+      TARGET: x86_64-pc-windows-msvc
+      # when-configured: sign when the Environment has the complete signing
+      # configuration, pass the executable through without a publisher
+      # signature when it has none, fail when it has part. required: sign or
+      # fail.
+      SIGNING_POLICY: when-configured
+    steps:
+      - name: Check out the approved commit
+        # actions/checkout v7.0.0
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          ref: ${{ needs.preflight.outputs.commit }}
+          persist-credentials: false
+
+      - name: Download the executable
+        # actions/download-artifact v8.0.2
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: build-x86_64-pc-windows-msvc
+          path: ${{ runner.temp }}/build
+
+      - name: Check the executable
+        shell: pwsh
+        env:
+          EXPECTED: ${{ needs.build.outputs.sha256-x86_64-pc-windows-msvc }}
+        run: |
+          $Actual = (Get-FileHash -Algorithm SHA256 "$env:RUNNER_TEMP/build/cgd.exe").Hash.ToLowerInvariant()
+          if (-not $env:EXPECTED -or $Actual -cne $env:EXPECTED) {
+            throw "the executable has SHA-256 $Actual, build recorded $env:EXPECTED"
+          }
+
+      - name: Decide whether to sign
+        id: decision
+        shell: pwsh
+        env:
+          CLIENT_ID: ${{ vars.AZURE_CLIENT_ID != '' }}
+          TENANT_ID: ${{ vars.AZURE_TENANT_ID != '' }}
+          SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID != '' }}
+          ENDPOINT: ${{ vars.ARTIFACT_SIGNING_ENDPOINT != '' }}
+          ACCOUNT: ${{ vars.ARTIFACT_SIGNING_ACCOUNT != '' }}
+          PROFILE: ${{ vars.ARTIFACT_SIGNING_PROFILE != '' }}
+          SUBJECT: ${{ vars.WINDOWS_SIGNER_SUBJECT != '' }}
+        run: |
+          $Decision = python .github/release-assets.py signing-decision $env:SIGNING_POLICY `
+            "AZURE_CLIENT_ID=$env:CLIENT_ID" "AZURE_TENANT_ID=$env:TENANT_ID" `
+            "AZURE_SUBSCRIPTION_ID=$env:SUBSCRIPTION_ID" "ARTIFACT_SIGNING_ENDPOINT=$env:ENDPOINT" `
+            "ARTIFACT_SIGNING_ACCOUNT=$env:ACCOUNT" "ARTIFACT_SIGNING_PROFILE=$env:PROFILE" `
+            "WINDOWS_SIGNER_SUBJECT=$env:SUBJECT"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $Decision
+          $Decision | Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
+
+      - name: Log in to Azure with GitHub OIDC
+        if: ${{ steps.decision.outputs.action == 'sign' }}
+        # azure/login v3.1.0
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Sign with Artifact Signing
+        if: ${{ steps.decision.outputs.action == 'sign' }}
+        # Azure/artifact-signing-action v2.0.0
+        uses: Azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82
+        with:
+          endpoint: ${{ vars.ARTIFACT_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.ARTIFACT_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.ARTIFACT_SIGNING_PROFILE }}
+          files: ${{ runner.temp }}\build\cgd.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          # No shared cache in a job that signs; only the Azure CLI login.
+          cache-dependencies: false
+          # These ten credential settings reproduce the Azure CLI example in Microsoft's
+          # Azure/artifact-signing-action docs/OIDC.md, with its order and values intact.
+          # This workflow uses its own signing profile and executable and disables caching.
+          # https://github.com/Azure/artifact-signing-action/blob/c7ab2a863ab5f9a846ddb8265964877ef296ee82/docs/OIDC.md#L41-L50
+          # The example is used under the following MIT license.
+          #
+          #     MIT License
+          #
+          #     Copyright (c) Microsoft Corporation.
+          #
+          #     Permission is hereby granted, free of charge, to any person obtaining a copy
+          #     of this software and associated documentation files (the "Software"), to deal
+          #     in the Software without restriction, including without limitation the rights
+          #     to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+          #     copies of the Software, and to permit persons to whom the Software is
+          #     furnished to do so, subject to the following conditions:
+          #
+          #     The above copyright notice and this permission notice shall be included in all
+          #     copies or substantial portions of the Software.
+          #
+          #     THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+          #     IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+          #     FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+          #     AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+          #     LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+          #     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+          #     SOFTWARE
+          exclude-environment-credential: true
+          exclude-workload-identity-credential: true
+          exclude-managed-identity-credential: true
+          exclude-shared-token-cache-credential: true
+          exclude-visual-studio-credential: true
+          exclude-visual-studio-code-credential: true
+          exclude-azure-cli-credential: false
+          exclude-azure-powershell-credential: true
+          exclude-azure-developer-cli-credential: true
+          exclude-interactive-browser-credential: true
+
+      - name: Verify the publisher signature
+        id: result
+        shell: pwsh
+        env:
+          ACTION: ${{ steps.decision.outputs.action }}
+          REASON: ${{ steps.decision.outputs.reason }}
+          SIGNER_SUBJECT: ${{ vars.WINDOWS_SIGNER_SUBJECT }}
+        run: |
+          $Binary = "$env:RUNNER_TEMP/build/cgd.exe"
+          $Signature = Get-AuthenticodeSignature -FilePath $Binary
+          if ($env:ACTION -eq "sign") {
+            if ($Signature.Status -ne "Valid" -or $Signature.SignerCertificate.Subject -cne $env:SIGNER_SUBJECT) {
+              throw "the signature is $($Signature.Status) by '$($Signature.SignerCertificate.Subject)', expected Valid by '$env:SIGNER_SUBJECT'"
+            }
+            if (-not $Signature.TimeStamperCertificate) {
+              throw "the signature has no RFC 3161 timestamp"
+            }
+            $Record = [ordered]@{ state = "signed"; signer = $Signature.SignerCertificate.Subject }
+          }
+          else {
+            if ($Signature.Status -ne "NotSigned") {
+              throw "a pass-through executable has signature status $($Signature.Status)"
+            }
+            $Record = [ordered]@{ state = "none"; reason = $env:REASON }
+          }
+          $Json = ConvertTo-Json -Compress $Record
+          $Sha256 = (Get-FileHash -Algorithm SHA256 $Binary).Hash.ToLowerInvariant()
+          "sha256-$env:TARGET=$Sha256", "signature-$env:TARGET=$Json" | Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
+          "${env:TARGET}: $Json" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+
+      - name: Keep the executable
+        # actions/upload-artifact v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: signed-x86_64-pc-windows-msvc
+          path: ${{ runner.temp }}/build/cgd.exe
+          if-no-files-found: error
+          retention-days: 30
+
+  package:
+    name: Package (${{ matrix.target }})
+    needs: [preflight, build, sbom, sign-macos, sign-windows]
+    strategy:
+      fail-fast: false
+      matrix:
+        include: *targets
+    runs-on: ${{ matrix.runner }}
+    continue-on-error: ${{ !matrix.required }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      TARGET: ${{ matrix.target }}
+      SOURCE: ${{ matrix.source }}
+    steps:
+      - name: Check out the approved commit
+        # actions/checkout v7.0.0
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          ref: ${{ needs.preflight.outputs.commit }}
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal
+          echo "RUSTUP_TOOLCHAIN=${RUST_TOOLCHAIN}" >>"${GITHUB_ENV}"
+
+      - name: Download the build
+        # actions/download-artifact v8.0.2
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: build-${{ matrix.target }}
+          path: ${{ runner.temp }}/build
+
+      - name: Download the signed executable
+        if: ${{ matrix.source != 'build' }}
+        # actions/download-artifact v8.0.2
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: signed-${{ matrix.target }}
+          path: ${{ runner.temp }}/signed
+
+      - name: Download the third-party notices
+        # actions/download-artifact v8.0.2
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: sbom
+          path: ${{ runner.temp }}/sbom
+
+      # The executable of the job that produced it last, by that job's record;
+      # the notices are the bytes that the SBOM comparison passed. jq and the
+      # digest as in `build`.
+      - name: Gather the files to pack
+        shell: bash
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          jq=(jq)
+          [[ ${RUNNER_OS} != Windows ]] || jq+=(--binary)
+          executable=cgd
+          [[ ${TARGET} != *-windows-msvc ]] || executable=cgd.exe
+          from="${RUNNER_TEMP}/build"
+          [[ ${SOURCE} == build ]] || from="${RUNNER_TEMP}/signed"
+          # shellcheck disable=SC2016 # a jq program, not shell
+          expected="$("${jq[@]}" -r --arg job "${SOURCE}" --arg key "sha256-${TARGET}" '.[$job].outputs[$key] // ""' <<<"${NEEDS}")"
+          actual="$({ sha256sum <"${from}/${executable}" || shasum -a 256 <"${from}/${executable}"; } | cut -d ' ' -f 1)"
+          [[ -n ${expected} && ${actual} == "${expected}" ]] ||
+            { echo "::error::the executable has SHA-256 ${actual}, ${SOURCE} recorded ${expected}"; exit 1; }
+          mkdir "${RUNNER_TEMP}/pack"
+          cp "${from}/${executable}" "${RUNNER_TEMP}/pack/${executable}"
+          chmod 0755 "${RUNNER_TEMP}/pack/${executable}"
+          cp "${RUNNER_TEMP}/build/THIRD-PARTY-LICENSES-rust.html" "${RUNNER_TEMP}/pack/"
+          cp "${RUNNER_TEMP}/sbom/THIRD-PARTY-LICENSES-${TARGET}.txt" "${RUNNER_TEMP}/pack/THIRD-PARTY-LICENSES.txt"
+
+      - name: Pack and smoke-test the archive
+        if: ${{ runner.os != 'Windows' }}
+        shell: bash
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          set -euo pipefail
+          bash packaging/archive.sh pack "${TARGET}" "${RUNNER_TEMP}/pack" "${RUNNER_TEMP}/dist"
+          bash packaging/archive.sh smoke "${RUNNER_TEMP}/dist/cgd-v${VERSION}-${TARGET}.tar.gz" "${VERSION}"
+
+      - name: Pack and smoke-test the archive
+        if: ${{ runner.os == 'Windows' }}
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          pwsh -File packaging/archive.ps1 pack $env:TARGET "$env:RUNNER_TEMP/pack" "$env:RUNNER_TEMP/dist"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          pwsh -File packaging/archive.ps1 smoke "$env:RUNNER_TEMP/dist/cgd-v$env:VERSION-$env:TARGET.zip" $env:VERSION
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Keep the archive
+        # actions/upload-artifact v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: package-${{ matrix.target }}
+          path: ${{ runner.temp }}/dist/
+          if-no-files-found: error
+          retention-days: 30
+
+  assemble:
+    name: Assemble the release assets
+    needs: [preflight, build, sign-macos, sign-windows, package]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      sha256sums: ${{ steps.assemble.outputs.sha256sums }}
+      targets: ${{ steps.assemble.outputs.targets }}
+    steps:
+      - name: Check out the approved commit
+        # actions/checkout v7.0.0
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          ref: ${{ needs.preflight.outputs.commit }}
+          persist-credentials: false
+
+      - name: Download the archives
+        # actions/download-artifact v8.0.2
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: package-*
+          path: ${{ runner.temp }}/artifacts
+
+      - name: Download the SBOMs and notices
+        # actions/download-artifact v8.0.2
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: sbom
+          path: ${{ runner.temp }}/artifacts/sbom
+
+      # The summary shows every asset and each target's publisher signature;
+      # read it before approving `publish`. The outputs are the SHA-256 of
+      # SHA256SUMS and the targets that `verify` checks.
+      - name: Check the archives and write the manifest and checksums
+        id: assemble
+        shell: bash
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+          COMMIT: ${{ needs.preflight.outputs.commit }}
+        run: >-
+          python3 .github/release-assets.py assemble
+          "${RUNNER_TEMP}/artifacts" "${RUNNER_TEMP}/release" "${VERSION}" "${COMMIT}"
+          | tee -a "${GITHUB_OUTPUT}"
+
+      - name: Keep the release assets
+        # actions/upload-artifact v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: release-assets
+          path: ${{ runner.temp }}/release/
+          if-no-files-found: error
+          retention-days: 30
+
+  # Before approving: the same evidence as for crates-io (the commit and tag
+  # object against the publication receipt, a successful Public qualification
+  # run on that commit), then the summary of `assemble`.
+  publish:
+    name: Publish the release assets
+    needs: [preflight, assemble]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: github-release
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      VERSION: ${{ needs.preflight.outputs.version }}
+      COMMIT: ${{ needs.preflight.outputs.commit }}
+      TAG_OBJECT: ${{ needs.preflight.outputs.tag-object }}
+      SHA256SUMS: ${{ needs.assemble.outputs.sha256sums }}
+    steps:
+      - name: Check out the approved commit
+        # actions/checkout v7.0.0
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          ref: ${{ needs.preflight.outputs.commit }}
+          persist-credentials: false
+
+      - name: Download the release assets
+        # actions/download-artifact v8.0.2
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: release-assets
+          path: ${{ runner.temp }}/release
+
+      - name: Check the assets against the approved checksums
+        run: python3 .github/release-assets.py check-files "${RUNNER_TEMP}/release" "${VERSION}" "${SHA256SUMS}"
+
+      - name: Reread the tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="v${VERSION}"
+          git fetch --quiet --no-tags --force origin "+refs/tags/${tag}:refs/tags/${tag}"
+          [[ $(git rev-parse "refs/tags/${tag}") == "${TAG_OBJECT}" &&
+            $(git cat-file tag "${TAG_OBJECT}" | sed -n '/^$/q;s/^object //p') == "${COMMIT}" ]] ||
+            { echo "::error::${tag} is no longer the approved tag object ${TAG_OBJECT}"; exit 1; }
+
+      - name: Compare with the assets already on the Release
+        id: release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          python3 .github/release-assets.py check-release
+          "${RUNNER_TEMP}/release" "${VERSION}" "${SHA256SUMS}" "${GITHUB_REPOSITORY}"
+          | tee -a "${GITHUB_OUTPUT}"
+
+      - name: Attest build provenance
+        # actions/attest v4.2.2
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: ${{ runner.temp }}/release/*
+
+      # Again after the attestation, immediately before the first upload.
+      - name: Reread the tag before uploading
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="v${VERSION}"
+          git fetch --quiet --no-tags --force origin "+refs/tags/${tag}:refs/tags/${tag}"
+          [[ $(git rev-parse "refs/tags/${tag}") == "${TAG_OBJECT}" &&
+            $(git cat-file tag "${TAG_OBJECT}" | sed -n '/^$/q;s/^object //p') == "${COMMIT}" ]] ||
+            { echo "::error::${tag} is no longer the approved tag object ${TAG_OBJECT}"; exit 1; }
+
+      # Only to the Release checked above: the helper rereads it by its tag
+      # before each upload and stops if it changed. GitHub has no conditional
+      # create, so do not edit the Release while this job runs.
+      - name: Upload the missing assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ steps.release.outputs.release-id }}
+        run: >-
+          python3 .github/release-assets.py upload
+          "${RUNNER_TEMP}/release" "${VERSION}" "${SHA256SUMS}" "${GITHUB_REPOSITORY}" "${RELEASE_ID}"
+
+  # Every target that `assemble` listed, the best-effort one included once
+  # published, on the runner `build` uses for it; each must pass.
+  verify:
+    name: Verify (${{ matrix.target }})
+    needs: [preflight, assemble, publish]
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.assemble.outputs.targets) }}
+    runs-on: >-
+      ${{ fromJSON('{"x86_64-unknown-linux-gnu": "ubuntu-24.04",
+      "aarch64-unknown-linux-gnu": "ubuntu-24.04-arm",
+      "aarch64-apple-darwin": "macos-15",
+      "x86_64-apple-darwin": "macos-15-intel",
+      "x86_64-pc-windows-msvc": "windows-2025"}')[matrix.target] }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      attestations: read
+    env:
+      TARGET: ${{ matrix.target }}
+      VERSION: ${{ needs.preflight.outputs.version }}
+      PYTHON: ${{ matrix.target == 'x86_64-pc-windows-msvc' && 'python' || 'python3' }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check out the approved commit
+        # actions/checkout v7.0.0
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          ref: ${{ needs.preflight.outputs.commit }}
+          persist-credentials: false
+
+      # The target's archive, its .sha256 and SBOM, the manifest and
+      # SHA256SUMS. The helper names the archive for the later steps.
+      - name: Download and check the assets of this target
+        id: download
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="${RUNNER_TEMP}/download"
+          gh release download "v${VERSION}" --repo "${GITHUB_REPOSITORY}" --dir "${dir}" \
+            --pattern "cgd-v${VERSION}-release.json" --pattern "cgd-v${VERSION}-SHA256SUMS" \
+            --pattern "cgd-v${VERSION}-${TARGET}.*"
+          "${PYTHON}" .github/release-assets.py check-download "${dir}" "${VERSION}" "${TARGET}" | tee -a "${GITHUB_OUTPUT}"
+
+      - name: Verify the build provenance
+        shell: bash
+        env:
+          ARCHIVE: ${{ steps.download.outputs.archive }}
+        run: |
+          set -euo pipefail
+          for file in "${ARCHIVE}" "cgd-v${VERSION}-SHA256SUMS"; do
+            gh attestation verify "${RUNNER_TEMP}/download/${file}" --repo "${GITHUB_REPOSITORY}" \
+              --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release.yml" \
+              --source-ref "refs/tags/v${VERSION}" --deny-self-hosted-runners
+          done
+
+      - name: Smoke-test the archive
+        if: ${{ runner.os != 'Windows' }}
+        shell: bash
+        env:
+          ARCHIVE: ${{ steps.download.outputs.archive }}
+        run: bash packaging/archive.sh smoke "${RUNNER_TEMP}/download/${ARCHIVE}" "${VERSION}"
+
+      - name: Smoke-test the archive
+        if: ${{ runner.os == 'Windows' }}
+        shell: pwsh
+        env:
+          ARCHIVE: ${{ steps.download.outputs.archive }}
+        run: pwsh -File packaging/archive.ps1 smoke "$env:RUNNER_TEMP/download/$env:ARCHIVE" $env:VERSION
+
+      - name: Check the publisher signature
+        if: ${{ runner.os == 'macOS' }}
+        shell: bash
+        env:
+          ARCHIVE: ${{ steps.download.outputs.archive }}
+          SIGNATURE: ${{ steps.download.outputs.signature }}
+          SIGNER: ${{ steps.download.outputs.signer }}
+          TEAM: ${{ steps.download.outputs.team }}
+        run: |
+          set -euo pipefail
+          mkdir "${RUNNER_TEMP}/extract"
+          tar -xzf "${RUNNER_TEMP}/download/${ARCHIVE}" -C "${RUNNER_TEMP}/extract"
+          binary="${RUNNER_TEMP}/extract/${ARCHIVE%.tar.gz}/cgd"
+          details="$(codesign --display --verbose=2 "${binary}" 2>&1 || true)"
+          if [[ ${SIGNATURE} == signed ]]; then
+            codesign --verify --strict --verbose=2 "${binary}"
+            [[ $(sed -n 's/^Authority=//p' <<<"${details}" | head -n 1) == "${SIGNER}" &&
+              $(sed -n 's/^TeamIdentifier=//p' <<<"${details}") == "${TEAM}" ]] ||
+              { echo "::error::the executable is not signed by ${SIGNER}"; exit 1; }
+          elif grep -q '^Authority=' <<<"${details}"; then
+            echo "::error::the manifest records no publisher signature, the executable has a Developer ID signature"
+            exit 1
+          fi
+
+      - name: Check the publisher signature
+        if: ${{ runner.os == 'Windows' }}
+        shell: pwsh
+        env:
+          ARCHIVE: ${{ steps.download.outputs.archive }}
+          SIGNATURE: ${{ steps.download.outputs.signature }}
+          SIGNER: ${{ steps.download.outputs.signer }}
+        run: |
+          $Extract = "$env:RUNNER_TEMP/extract"
+          Expand-Archive -LiteralPath "$env:RUNNER_TEMP/download/$env:ARCHIVE" -DestinationPath $Extract
+          $Base = [System.IO.Path]::GetFileNameWithoutExtension($env:ARCHIVE)
+          $Signature = Get-AuthenticodeSignature -FilePath "$Extract/$Base/cgd.exe"
+          if ($env:SIGNATURE -eq "signed") {
+            if ($Signature.Status -ne "Valid" -or $Signature.SignerCertificate.Subject -cne $env:SIGNER) {
+              throw "the signature is $($Signature.Status) by '$($Signature.SignerCertificate.Subject)', expected Valid by '$env:SIGNER'"
+            }
+          }
+          elseif ($Signature.Status -ne "NotSigned") {
+            throw "the manifest records no publisher signature, the executable's Authenticode status is $($Signature.Status)"
+          }

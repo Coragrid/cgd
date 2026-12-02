@@ -9,15 +9,22 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use crate::cli::ThemeArg;
-use crate::client::{CompanyStatus, Holder, OwnershipComputation};
+use crate::client::{
+    CompanyId, CompanyStatus, FactAssertion, FactResource, FinancialAccuracy, FinancialSource,
+    FinancialStatementListPage, Holder, OwnershipComputation,
+};
 use crate::config::{display_origin, EffectiveConfig};
 use crate::output::{
-    current_first, escape_terminal_controls, legal_person_key, legal_person_state, ownership_share,
-    short_percent, stated_key, threshold_rule, voting_share,
+    accuracy_decimals, current_first, escape_terminal_controls, escape_terminal_text,
+    evidence_locator, financial_evidence_fields, financial_fact_fields, financial_line_cell,
+    financial_line_comparative, financial_line_value, financial_statement_row, legal_person_key,
+    legal_person_state, ownership_share, short_percent, stated_key, statement_period,
+    threshold_rule, voting_share, withheld_assertion, ImageLines,
 };
 use crate::tui::app::{
-    row_count, App, CallerState, CompanyListItem, Focus, Overlay, OwnershipList, OwnershipRow,
-    OwnershipView, Route, DOCUMENT_FIELD_COUNT,
+    line_facts, row_count, statement_count, App, CallerState, CompanyListItem, Details,
+    FinancialAnswer, Focus, Overlay, OwnershipList, OwnershipRow, OwnershipView, Route,
+    DOCUMENT_FIELD_COUNT,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -86,12 +93,18 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App, theme: Theme, config: &Effec
         Route::Officers => render_officers(frame, body, app, theme),
         Route::Identifiers => render_identifiers(frame, body, app, theme),
         Route::Ownership => render_ownership(frame, body, app, theme),
+        Route::Financials => render_financials(frame, body, app, theme),
+        Route::Statement => render_statement(frame, body, app, theme),
+        Route::Line => render_line(frame, body, app, theme),
+        Route::Evidence => render_evidence(frame, body, app, theme),
         Route::Document => render_document(frame, body, app, theme),
         Route::Auth => render_auth(frame, body, app, theme, config),
     }
     render_footer(frame, footer, app, theme);
-    if app.overlay == Some(Overlay::Help) {
-        render_help(frame, area, theme);
+    match app.overlay {
+        Some(Overlay::Help) => render_help(frame, area, app.route, app.failure.is_some(), theme),
+        Some(Overlay::Details(details)) => render_details(frame, area, app, details, theme),
+        None => {}
     }
 }
 
@@ -392,9 +405,13 @@ fn render_detail(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme) {
                 Line::raw(""),
                 Line::raw("Press o to inspect current source-attributed officers."),
                 Line::raw("Press h for holders and beneficial owners."),
+                Line::raw("Press f for financial statements."),
                 Line::raw(""),
                 Line::raw("Use Tab to select document mode and inspect a doc_ ID."),
-                Line::raw("Fact resources and document bytes remain governance-gated."),
+                Line::raw(
+                    "Open a statement line to inspect its fact evidence. \
+                     Full document bytes remain governance-gated.",
+                ),
             ])
             .block(Block::default().borders(Borders::ALL).title(" evidence "))
             .wrap(Wrap { trim: false }),
@@ -1060,6 +1077,1330 @@ fn ownership_detail(row: OwnershipRow<'_>, theme: Theme) -> Vec<Line<'static>> {
     }
 }
 
+/// The company's financial statements, a view of its own opened from the
+/// company view with `f`: newest first, with the cells `cgd financials
+/// list` prints. The withheld count and a cut list are notes above the
+/// table; a 451 is the view's own message. The selected statement's sources
+/// are listed beneath the table where there is room, Tab shows the whole of
+/// it at every size, and Enter opens it. Below 110 columns the table keeps
+/// kind, scope, period and currency, and the lines beneath name the
+/// statement and its comparison period.
+fn render_financials(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme) {
+    let Some(view) = app.financials.as_ref() else {
+        render_nothing_loaded(
+            frame,
+            area,
+            " financials ",
+            "No financial statements loaded.",
+        );
+        return;
+    };
+    let subject = company_subject(app, &view.company_id);
+    let page = match (&view.list, view.list.refusal()) {
+        (FinancialAnswer::Served(page), _) => page,
+        (_, refusal) => {
+            let (label, message) = refusal.unwrap_or_default();
+            render_financial_restricted(
+                frame,
+                area,
+                &format!(" financials · {subject} "),
+                &label,
+                "no statement of this company is served.",
+                message,
+                "r retries · Esc returns to the company.",
+                view.stale,
+                theme,
+            );
+            return;
+        }
+    };
+    let mut block = Block::default().borders(Borders::ALL).title(format!(
+        " financials · {subject} · {} ",
+        statement_count(page.data.len(), page.has_more)
+    ));
+    if !page.data.is_empty() {
+        block = block.title_bottom(Line::from(" Tab: details · Enter: statement ").right_aligned());
+    }
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let inner = stale_label(frame, inner, view.stale, theme);
+    let width = inner.width;
+    let notes = financials_notes(page, width, theme);
+    // The notes give way to the rows on the smallest terminals; Tab shows
+    // them with the selected statement.
+    let notes_height = if usize::from(inner.height) >= notes.len() + 3 {
+        notes.len()
+    } else {
+        0
+    };
+    let [notes_area, table_area] =
+        Layout::vertical([Constraint::Length(notes_height as u16), Constraint::Min(0)])
+            .areas(inner);
+    frame.render_widget(Paragraph::new(notes), notes_area);
+    if page.data.is_empty() {
+        frame.render_widget(
+            Paragraph::new("No financial statements are served for this company.")
+                .style(Style::default().fg(theme.muted))
+                .wrap(Wrap { trim: false }),
+            table_area,
+        );
+        return;
+    }
+    let wide = area.width >= 110;
+    let rows = page
+        .data
+        .iter()
+        .map(|item| {
+            let [id, kind, scope, period, currency, comparative, _] = financial_statement_row(item);
+            if wide {
+                vec![id, kind, scope, period, currency, comparative]
+            } else {
+                vec![kind, scope, period, currency]
+            }
+        })
+        .collect::<Vec<_>>();
+    let columns: &[(&str, Fit)] = if wide {
+        &[
+            ("FINANCIAL ID", Fit::Whole),
+            ("KIND", Fit::UpTo(16)),
+            ("SCOPE", Fit::UpTo(7)),
+            ("PERIOD", Fit::Whole),
+            ("CURRENCY", Fit::Whole),
+            ("COMPARATIVE", Fit::Rest(11)),
+        ]
+    } else {
+        &[
+            ("KIND", Fit::Rest(4)),
+            ("SCOPE", Fit::UpTo(7)),
+            ("PERIOD", Fit::Whole),
+            ("CURRENCY", Fit::Whole),
+        ]
+    };
+    let selected = app.financial_selection.min(rows.len() - 1);
+    let item = &page.data[selected];
+    let mut pane = Vec::new();
+    if !wide {
+        let [id, _, _, _, _, comparative, _] = financial_statement_row(item);
+        pane.extend(field_lines("statement", &id, width, theme.accent));
+        pane.extend(field_lines(
+            "comparative period",
+            &comparative,
+            width,
+            Color::Reset,
+        ));
+    }
+    for source in &item.sources {
+        pane.extend(field_lines(
+            "source",
+            &source_text(source),
+            width,
+            Color::Reset,
+        ));
+    }
+    if let Some(standard) = item.header.accounting_standard.as_deref() {
+        pane.extend(field_lines(
+            "accounting standard",
+            standard,
+            width,
+            Color::Reset,
+        ));
+    }
+    let groups = [fit_rows(columns, rows, width, "STATEMENTS")];
+    // The lines beneath show only where the table keeps its header and up
+    // to three rows; Tab shows them at every size.
+    let table_need = 1 + groups[0].rows.iter().map(Vec::len).sum::<usize>();
+    let room = usize::from(table_area.height);
+    let pane_fits = room >= 1 + table_need.saturating_sub(1).min(3) + 1 + pane.len();
+    let table_height = if pane_fits {
+        table_need.min(room - 1 - pane.len())
+    } else {
+        room
+    };
+    let [table_area, _, pane_area] = Layout::vertical([
+        Constraint::Length(table_height as u16),
+        Constraint::Length(u16::from(pane_fits)),
+        Constraint::Min(0),
+    ])
+    .areas(table_area);
+    app.page_rows.set(render_groups(
+        frame,
+        table_area,
+        &groups,
+        Some(selected),
+        theme,
+    ));
+    if pane_fits {
+        frame.render_widget(Paragraph::new(pane), pane_area);
+    }
+}
+
+/// The list's notes: a redirect's two IDs, the withheld count and a cut
+/// list.
+fn financials_notes(
+    page: &FinancialStatementListPage,
+    width: u16,
+    theme: Theme,
+) -> Vec<Line<'static>> {
+    let mut notes = Vec::new();
+    if page.requested_company_id != page.company_id {
+        notes.extend(field_lines(
+            "requested ID",
+            page.requested_company_id.as_str(),
+            width,
+            Color::Reset,
+        ));
+        notes.extend(field_lines(
+            "company ID",
+            page.company_id.as_str(),
+            width,
+            theme.accent,
+        ));
+    }
+    if let Some(withheld) = page.withheld_statements {
+        let withheld = usize::try_from(withheld).unwrap_or(usize::MAX);
+        notes.extend(field_lines(
+            "withheld",
+            &format!(
+                "{}: none of their sources is cleared for financial values",
+                statement_count(withheld, false)
+            ),
+            width,
+            theme.warn,
+        ));
+    }
+    if page.has_more {
+        notes.extend(field_lines(
+            "note",
+            &format!(
+                "{}; cgd financials list narrows by kind and year",
+                statement_count(page.data.len(), true)
+            ),
+            width,
+            theme.warn,
+        ));
+    }
+    notes
+}
+
+/// A member document as one line: system, format, filing day, document.
+fn source_text(source: &FinancialSource) -> String {
+    format!(
+        "{} · {} · filed {} · {}",
+        source.source.system,
+        source.format,
+        source.filed_on.as_deref().unwrap_or("n/a"),
+        source.document_id
+    )
+}
+
+/// One statement, opened from the list with Enter: the header as key and
+/// value lines, each source on a line, then one row per line with the key,
+/// the catalog name, the wording as filed, the value and the comparison
+/// column's value, exactly as served, then the keys the filing provably
+/// does not state with their reason. The selection moves through the lines
+/// and then the absent keys; Enter opens the selected line, or shows the
+/// selected absent key whole. On a short terminal the header gives way
+/// first; below 100 columns the table keeps key, filed wording and both
+/// values, below 80 key and both values. A row whose amounts cannot share a
+/// line is shown as its fields, stacked.
+fn render_statement(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme) {
+    let Some(view) = app.statement.as_ref() else {
+        render_nothing_loaded(frame, area, " statement ", "No financial statement loaded.");
+        return;
+    };
+    let statement = match (&view.statement, view.statement.refusal()) {
+        (FinancialAnswer::Served(statement), _) => statement,
+        (_, refusal) => {
+            let (label, message) = refusal.unwrap_or_default();
+            render_financial_restricted(
+                frame,
+                area,
+                &format!(" statement · {} ", view.financial_id),
+                &label,
+                "this statement is not served.",
+                message,
+                "r retries · Esc reads the statements again.",
+                view.stale,
+                theme,
+            );
+            return;
+        }
+    };
+    let header = &statement.header;
+    let rows = statement.line_items.len();
+    let absent = &statement.absent_line_items;
+    let selected = app
+        .statement_selection
+        .min((rows + absent.len()).saturating_sub(1));
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(format!(
+            " statement · {} · {} · {} ",
+            escape_terminal_text(&header.kind),
+            escape_terminal_text(&statement_period(&header.period)),
+            statement.id
+        ))
+        .title_bottom(
+            Line::from(if selected < rows {
+                " Enter: line "
+            } else {
+                " Enter: absent key "
+            })
+            .right_aligned(),
+        );
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let inner = stale_label(frame, inner, view.stale, theme);
+    let inner = lifecycle_label(frame, inner, &statement.lifecycle.status, theme);
+    let width = inner.width;
+    let fiscal_year = header
+        .fiscal_year
+        .map_or_else(|| "n/a".to_owned(), |year| year.to_string());
+    let currency = match header.accounting_standard.as_deref() {
+        Some(standard) => format!("{} · {standard}", header.currency),
+        None => header.currency.clone(),
+    };
+    let mut summary = Vec::new();
+    let fields = [
+        (
+            "kind",
+            format!(
+                "{} · {} · {} {fiscal_year}",
+                header.kind, header.reporting_scope, header.fiscal_period
+            ),
+        ),
+        ("period", statement_period(&header.period)),
+        (
+            "comparative period",
+            header
+                .comparative_period
+                .as_ref()
+                .map_or_else(|| "n/a".to_owned(), statement_period),
+        ),
+        ("currency", currency),
+    ];
+    for (label, value) in fields {
+        summary.extend(field_lines(label, &value, width, Color::Reset));
+    }
+    for source in &statement.sources {
+        summary.extend(field_lines(
+            "source",
+            &source_text(source),
+            width,
+            Color::Reset,
+        ));
+    }
+
+    let columns: &[(&str, Fit)] = if area.width >= 100 {
+        &[
+            ("KEY", Fit::UpTo(25)),
+            ("NAME", Fit::UpTo(22)),
+            ("LOCAL NAME", Fit::Rest(8)),
+            ("VALUE", Fit::Whole),
+            ("COMPARATIVE", Fit::Whole),
+            ("EVIDENCE", Fit::UpTo(12)),
+        ]
+    } else if area.width >= 80 {
+        &[
+            ("KEY", Fit::UpTo(25)),
+            ("LOCAL NAME", Fit::Rest(8)),
+            ("VALUE", Fit::Whole),
+            ("COMPARATIVE", Fit::Whole),
+        ]
+    } else {
+        &[
+            ("KEY", Fit::Rest(8)),
+            ("VALUE", Fit::Whole),
+            ("COMPARATIVE", Fit::Whole),
+        ]
+    };
+    let cells = statement
+        .line_items
+        .iter()
+        .map(|line| {
+            let value = financial_line_cell(line);
+            let comparative = financial_line_comparative(line).to_owned();
+            let evidence = line
+                .evidence
+                .as_ref()
+                .map_or_else(|| "n/a".to_owned(), evidence_locator);
+            match columns.len() {
+                6 => vec![
+                    line.key.clone(),
+                    line.name.clone(),
+                    line.local_name.clone(),
+                    value,
+                    comparative,
+                    evidence,
+                ],
+                4 => vec![
+                    line.key.clone(),
+                    line.local_name.clone(),
+                    value,
+                    comparative,
+                ],
+                _ => vec![line.key.clone(), value, comparative],
+            }
+        })
+        .collect::<Vec<_>>();
+    let mut groups = vec![fit_rows(columns, cells, width, "LINES")];
+    if !absent.is_empty() {
+        groups.push(fit_rows(
+            &[
+                ("ABSENT KEY", Fit::UpTo(25)),
+                ("NAME", Fit::Rest(8)),
+                ("REASON", Fit::Whole),
+            ],
+            absent
+                .iter()
+                .map(|absent| {
+                    vec![
+                        absent.key.clone(),
+                        absent.name.clone(),
+                        absent.reason.clone(),
+                    ]
+                })
+                .collect(),
+            width,
+            "ABSENT KEYS",
+        ));
+    }
+    // The rows keep their heading and up to three rows, and the absent keys
+    // a row after their own heading; the header lines take what is left,
+    // first lines first. The rows scroll through both groups.
+    let height = usize::from(inner.height);
+    let line_rows = groups[0].rows.iter().map(Vec::len).sum::<usize>();
+    let absent_rows = groups
+        .get(1)
+        .map_or(0, |group| group.rows.iter().map(Vec::len).sum::<usize>());
+    let rows_need = 1 + line_rows + if absent_rows > 0 { 2 + absent_rows } else { 0 };
+    let rows_minimum = rows_need.min(1 + line_rows.min(3) + if absent_rows > 0 { 3 } else { 0 });
+    let summary_height = if summary.len() + 1 + rows_need <= height {
+        summary.len()
+    } else {
+        summary.len().min(height.saturating_sub(rows_minimum + 1))
+    };
+    summary.truncate(summary_height);
+    let summary_rows = if summary_height > 0 {
+        summary_height + 1
+    } else {
+        0
+    };
+    let [summary_area, rows_area] = Layout::vertical([
+        Constraint::Length(summary_rows.min(height) as u16),
+        Constraint::Min(0),
+    ])
+    .areas(inner);
+    frame.render_widget(Paragraph::new(summary), summary_area);
+    app.page_rows.set(render_groups(
+        frame,
+        rows_area,
+        &groups,
+        Some(selected),
+        theme,
+    ));
+}
+
+/// One line of the statement, opened with Enter: its wording, state, value
+/// and accuracy and the selected fact's evidence reference, which scroll
+/// with PgUp/PgDn and Home/End, then the facts it names (the own-period
+/// value, the comparison column's value, each conflicting fact), which the
+/// arrows select. Enter opens the selected fact's evidence; `r` reads the
+/// statement again. Where the viewport is short, the facts keep the
+/// selected one and the fields scroll in what is left.
+fn render_line(frame: &mut Frame<'_>, area: Rect, app: &mut App, theme: Theme) {
+    let (Some(view), Some(line)) = (app.statement.as_ref(), app.selected_line()) else {
+        render_nothing_loaded(frame, area, " line ", "No statement line selected.");
+        return;
+    };
+    let stale = view.stale;
+    let served = view.statement.served();
+    let currency = served.map_or("n/a", |statement| statement.header.currency.as_str());
+    let lifecycle = served.map_or("active", |statement| statement.lifecycle.status.as_str());
+    let (period, comparative_period) = served.map_or_else(
+        || ("n/a".to_owned(), "n/a".to_owned()),
+        |statement| {
+            (
+                statement_period(&statement.header.period),
+                statement
+                    .header
+                    .comparative_period
+                    .as_ref()
+                    .map_or_else(|| "n/a".to_owned(), statement_period),
+            )
+        },
+    );
+    let facts = line_facts(line);
+    let title = format!(
+        " line · {} · {} ",
+        escape_terminal_text(&line.key),
+        view.financial_id
+    );
+    let state_color = if line.state == "conflicting" {
+        theme.warn
+    } else {
+        Color::Reset
+    };
+    let width = area.width.saturating_sub(2);
+    let fields = [
+        ("key", line.key.clone(), Color::Reset),
+        ("name", line.name.clone(), Color::Reset),
+        ("local name", line.local_name.clone(), Color::Reset),
+        (
+            "local name language",
+            line.local_name_language
+                .clone()
+                .unwrap_or_else(|| "n/a".to_owned()),
+            Color::Reset,
+        ),
+        (
+            "local name source",
+            line.local_name_source.clone(),
+            Color::Reset,
+        ),
+        ("line type", line.line_type.clone(), Color::Reset),
+        ("state", line.state.clone(), state_color),
+        ("value", financial_line_value(line).to_owned(), state_color),
+        ("period", period, Color::Reset),
+        (
+            "accuracy",
+            line.accuracy
+                .as_ref()
+                .map_or_else(|| "n/a".to_owned(), accuracy_text),
+            Color::Reset,
+        ),
+        (
+            "comparative",
+            financial_line_comparative(line).to_owned(),
+            Color::Reset,
+        ),
+        ("comparative period", comparative_period, Color::Reset),
+        (
+            "comparative accuracy",
+            line.comparative.as_ref().map_or_else(
+                || "n/a".to_owned(),
+                |comparative| accuracy_text(&comparative.accuracy),
+            ),
+            Color::Reset,
+        ),
+        ("currency", currency.to_owned(), Color::Reset),
+    ];
+    let mut text = Vec::new();
+    for (label, value, color) in fields {
+        text.extend(field_lines(label, &value, width, color));
+    }
+
+    let selected = (!facts.is_empty()).then(|| app.line_fact_selection.min(facts.len() - 1));
+    if let Some(index) = selected {
+        text.push(Line::raw(""));
+        match facts[index].evidence {
+            Some(evidence) => {
+                let image = evidence
+                    .image
+                    .as_ref()
+                    .map_or("n/a", |image| image.status.as_str());
+                // The register of the evidence document, from the
+                // statement's sources; no fact is read for it.
+                let system = served
+                    .and_then(|statement| {
+                        statement
+                            .sources
+                            .iter()
+                            .find(|source| source.document_id == evidence.document_id)
+                    })
+                    .map_or("n/a", |source| source.source.system.as_str());
+                for (label, value) in [
+                    ("evidence", evidence.id.clone()),
+                    ("kind", evidence.kind.clone()),
+                    ("document", evidence.document_id.to_string()),
+                    ("source system", system.to_owned()),
+                    ("locator", evidence_locator(evidence)),
+                    ("image", image.to_owned()),
+                ] {
+                    text.extend(field_lines(label, &value, width, Color::Reset));
+                }
+            }
+            None => text.extend(field_lines(
+                "evidence",
+                "named by the fact; Enter shows it",
+                width,
+                theme.muted,
+            )),
+        }
+    }
+    let values = facts
+        .iter()
+        .map(|fact| {
+            match fact.column {
+                "own period" => line.value.clone(),
+                "comparative" => line
+                    .comparative
+                    .as_ref()
+                    .map(|comparative| comparative.value.clone()),
+                _ => None,
+            }
+            .unwrap_or_else(|| "n/a".to_owned())
+        })
+        .collect::<Vec<_>>();
+    // Every cell is whole; where column, value and fact ID do not fit side
+    // by side, a fact's cells are stacked.
+    let groups = (!facts.is_empty()).then(|| {
+        [fit_rows(
+            &[
+                ("COLUMN", Fit::Whole),
+                ("VALUE", Fit::Whole),
+                ("FACT ID", Fit::Whole),
+            ],
+            facts
+                .iter()
+                .zip(values)
+                .map(|(fact, value)| vec![fact.column.to_owned(), value, fact.fact_id.to_string()])
+                .collect(),
+            width,
+            "FACTS",
+        )]
+    });
+
+    let mut block = Block::default().borders(Borders::ALL).title(title);
+    if !facts.is_empty() {
+        block = block.title_bottom(Line::from(" Enter: evidence ").right_aligned());
+    }
+    let inner = block.inner(area);
+    let inner_after_label = {
+        // The label lines are drawn once the block is.
+        let mut rest = inner;
+        for drawn in [stale, lifecycle != "active"] {
+            if drawn && rest.height > 0 {
+                rest.y += 1;
+                rest.height -= 1;
+            }
+        }
+        rest
+    };
+    let height = usize::from(inner_after_label.height);
+    let (facts_need, selected_lines) = groups.as_ref().map_or((1, 1), |groups| {
+        let rows = &groups[0].rows;
+        (
+            1 + rows.iter().map(Vec::len).sum::<usize>(),
+            selected.map_or(1, |index| rows[index].len()),
+        )
+    });
+    let (text_height, gap, facts_height) = if text.len() + 1 + facts_need <= height {
+        (text.len(), 1, facts_need)
+    } else {
+        // The fields keep at least one row of their own, so they can be
+        // scrolled however tall the selected fact is.
+        let room = if text.is_empty() {
+            height
+        } else {
+            height.saturating_sub(1)
+        };
+        let facts_height = facts_need
+            .min((1 + selected_lines).max(height / 2))
+            .min(room);
+        // A blank line parts the fields from the facts where three lines
+        // of fields are left beside it.
+        let gap = usize::from(height - facts_height > 3);
+        (height - facts_height - gap, gap, facts_height)
+    };
+    let total = text.len();
+    let first = app.line_scroll.min(total.saturating_sub(text_height));
+    app.line_scroll = first;
+    app.page_rows.set(text_height.max(1));
+    if total > text_height {
+        block = block.title_bottom(Line::from(format!(
+            " fields {}–{} of {total} · PgUp/PgDn ",
+            first + 1,
+            (first + text_height).min(total)
+        )));
+    }
+    frame.render_widget(block, area);
+    let inner = stale_label(frame, inner, stale, theme);
+    let inner = lifecycle_label(frame, inner, lifecycle, theme);
+    let [text_area, _, facts_area] = Layout::vertical([
+        Constraint::Length(text_height as u16),
+        Constraint::Length(gap as u16),
+        Constraint::Length(facts_height as u16),
+    ])
+    .areas(inner);
+    frame.render_widget(
+        Paragraph::new(text).scroll((u16::try_from(first).unwrap_or(u16::MAX), 0)),
+        text_area,
+    );
+    match groups {
+        Some(groups) => {
+            render_groups(frame, facts_area, &groups, selected, theme);
+        }
+        None => frame.render_widget(
+            Paragraph::new("No fact is named for this line.")
+                .style(Style::default().fg(theme.muted)),
+            facts_area,
+        ),
+    }
+}
+
+/// A fact the line names, opened with Enter: its trace and value, then each
+/// evidence entry as text, in the API's order, with the lines `cgd facts
+/// get` prints: the document, the value as printed with its scale and sign,
+/// the wording and headings, the locator (page and regions for a PDF, the
+/// element for Inline XBRL) and the image's status as a word. The terminal
+/// draws no image. The text scrolls by line and by page; long values
+/// continue under their label, so none is cut at any width.
+fn render_evidence(frame: &mut Frame<'_>, area: Rect, app: &mut App, theme: Theme) {
+    let Some(view) = app.fact_evidence.as_ref() else {
+        render_nothing_loaded(frame, area, " evidence ", "No fact loaded.");
+        return;
+    };
+    let fact = match (&view.fact, view.fact.refusal()) {
+        (FinancialAnswer::Served(fact), _) => fact,
+        (_, refusal) => {
+            let (label, message) = refusal.unwrap_or_default();
+            render_financial_restricted(
+                frame,
+                area,
+                &format!(" evidence · {} · {} ", view.column, view.fact_id),
+                &label,
+                "this fact is not served.",
+                message,
+                "r retries · Esc reads the statement again for the line.",
+                view.stale,
+                theme,
+            );
+            return;
+        }
+    };
+    let stale = view.stale;
+    let title = format!(" evidence · {} · {} ", view.column, view.fact_id);
+    let width = area.width.saturating_sub(2);
+    let lines = evidence_lines(fact, width, theme);
+    let total = lines.len();
+    let shown = usize::from(area.height.saturating_sub(2)).saturating_sub(usize::from(stale));
+    let first = app.evidence_scroll.min(total.saturating_sub(shown));
+    app.evidence_scroll = first;
+    app.page_rows.set(shown.max(1));
+    let mut block = Block::default().borders(Borders::ALL).title(title);
+    if total > shown {
+        block = block.title_bottom(
+            Line::from(format!(
+                " {}–{} of {total} · ↑/↓ PgUp/PgDn ",
+                first + 1,
+                (first + shown).min(total)
+            ))
+            .right_aligned(),
+        );
+    }
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let inner = stale_label(frame, inner, stale, theme);
+    frame.render_widget(
+        Paragraph::new(lines).scroll((u16::try_from(first).unwrap_or(u16::MAX), 0)),
+        inner,
+    );
+}
+
+/// The fact's identity, then, for a financial fact, its trace and one block
+/// per evidence entry, each block opened by its `evidence` line. An
+/// available image is named with the command that saves it.
+fn evidence_lines(fact: &FactResource, width: u16, theme: Theme) -> Vec<Line<'static>> {
+    let mut lines = field_lines("fact", fact.id.as_str(), width, theme.accent);
+    lines.extend(field_lines(
+        "lifecycle",
+        &fact.lifecycle,
+        width,
+        Color::Reset,
+    ));
+    if !fact.successor_ids.is_empty() {
+        let successors = fact
+            .successor_ids
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.extend(field_lines("successors", &successors, width, Color::Reset));
+    }
+    let trace = match fact.assertion.as_ref() {
+        None => {
+            lines.extend(field_lines(
+                "assertion",
+                withheld_assertion(&fact.lifecycle),
+                width,
+                theme.warn,
+            ));
+            return lines;
+        }
+        Some(FactAssertion::Financial(trace)) => trace,
+        Some(other) => {
+            let family = match other {
+                FactAssertion::Relationship { .. } => "relationship",
+                FactAssertion::Ownership { .. } => "ownership",
+                _ => "not read by this version",
+            };
+            lines.extend(field_lines("family", family, width, Color::Reset));
+            lines.extend(field_lines(
+                "note",
+                &format!("not a financial fact; cgd facts get {} prints it", fact.id),
+                width,
+                theme.warn,
+            ));
+            return lines;
+        }
+    };
+    lines.extend(field_lines("family", "financial", width, Color::Reset));
+    for (label, value) in financial_fact_fields(trace) {
+        lines.extend(field_lines(label, &value, width, Color::Reset));
+    }
+    for entry in &trace.evidence {
+        lines.push(Line::raw(""));
+        for (label, value) in financial_evidence_fields(entry, ImageLines::Status) {
+            let color = if label == "evidence" {
+                theme.accent
+            } else {
+                Color::Reset
+            };
+            lines.extend(field_lines(label, &value, width, color));
+        }
+        if entry
+            .image
+            .as_ref()
+            .is_some_and(|image| image.status == "available")
+        {
+            lines.extend(field_lines(
+                "image file",
+                &format!(
+                    "cgd facts evidence-image {} {} --out <path>",
+                    fact.id, entry.id
+                ),
+                width,
+                theme.muted,
+            ));
+        }
+    }
+    lines
+}
+
+/// `stated, exact`, `inferred, decimals -3`, or the basis alone.
+fn accuracy_text(accuracy: &FinancialAccuracy) -> String {
+    match accuracy_decimals(accuracy).as_str() {
+        "" => accuracy.basis.clone(),
+        "exact" => format!("{}, exact", accuracy.basis),
+        decimals => format!("{}, decimals {decimals}", accuracy.basis),
+    }
+}
+
+/// A 451 (`source_rights_restricted`), or a line's fact refused with 403 or
+/// 404, as the view's own message: its label, what is not served, the API's
+/// code and detail as served, and the keys that apply.
+#[allow(clippy::too_many_arguments)]
+fn render_financial_restricted(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    title: &str,
+    label: &str,
+    withheld: &str,
+    message: &str,
+    keys: &str,
+    stale: bool,
+    theme: Theme,
+) {
+    let mut lines = Vec::new();
+    if stale {
+        lines.push(stale_line(theme));
+    }
+    lines.extend([
+        Line::from(vec![
+            Span::styled(
+                label.to_owned(),
+                Style::default().fg(theme.warn).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(format!(": {withheld}")),
+        ]),
+        Line::raw(escape_terminal_text(message)),
+        Line::raw(""),
+        Line::styled(keys.to_owned(), Style::default().fg(theme.muted)),
+    ]);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(title.to_owned()),
+            )
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+/// The label of a screen whose refresh failed.
+fn stale_line(theme: Theme) -> Line<'static> {
+    Line::styled(
+        "previous response; refresh failed",
+        Style::default().fg(theme.warn).add_modifier(Modifier::BOLD),
+    )
+}
+
+/// Draws the label of a screen whose refresh failed on the first line of
+/// `area` and returns the rest; `area` itself when the screen is current.
+fn stale_label(frame: &mut Frame<'_>, area: Rect, stale: bool, theme: Theme) -> Rect {
+    if !stale || area.height == 0 {
+        return area;
+    }
+    let [label, rest] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
+    frame.render_widget(Paragraph::new(stale_line(theme)), label);
+    rest
+}
+
+/// Draws the warning of a statement whose lifecycle is not `active` on the
+/// first line of `area`, a row of its own at every size, and returns the
+/// rest; `area` itself for an active statement.
+fn lifecycle_label(frame: &mut Frame<'_>, area: Rect, status: &str, theme: Theme) -> Rect {
+    if status == "active" || area.height == 0 {
+        return area;
+    }
+    let [label, rest] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
+    frame.render_widget(
+        Paragraph::new(Line::styled(
+            format!(
+                "unrecognized lifecycle {}: do not rely on it",
+                escape_terminal_text(status)
+            ),
+            Style::default().fg(theme.warn).add_modifier(Modifier::BOLD),
+        )),
+        label,
+    );
+    rest
+}
+
+fn render_nothing_loaded(frame: &mut Frame<'_>, area: Rect, title: &'static str, text: &str) {
+    frame.render_widget(
+        Paragraph::new(text.to_owned()).block(Block::default().borders(Borders::ALL).title(title)),
+        area,
+    );
+}
+
+/// The company's name when the view is of the company shown, else its ID;
+/// escaped.
+fn company_subject(app: &App, company_id: &CompanyId) -> String {
+    app.detail
+        .as_ref()
+        .filter(|company| company.id == *company_id)
+        .and_then(|company| company.name.as_deref())
+        .map_or_else(|| company_id.to_string(), escape_terminal_text)
+}
+
+/// How a column of a fitted table takes its width.
+#[derive(Debug, Clone, Copy)]
+enum Fit {
+    /// As wide as its header or widest cell; never cut. IDs, periods and
+    /// amounts, which print exactly as served.
+    Whole,
+    /// As wide as its header or widest cell, at most this many cells; a
+    /// longer cell ends in an ellipsis.
+    UpTo(usize),
+    /// What the other columns leave, at least this many cells; a longer
+    /// cell ends in an ellipsis.
+    Rest(usize),
+}
+
+/// The fewest cells a cut column of a fitted table keeps beside the whole
+/// ones (five and the ellipsis) before its row is stacked instead.
+const SHORTEST_CUT: usize = 6;
+
+/// A table's rows fitted to a width: its heading and, per row, the lines it
+/// takes, one where its cells share a line.
+struct FittedRows {
+    heading: Line<'static>,
+    rows: Vec<Vec<Line<'static>>>,
+}
+
+/// Fits `rows` to `width` display cells, of which the selection mark takes
+/// two. Cells are escaped; a cell cut to its column ends in an ellipsis, so
+/// truncation is visible, and a `Whole` cell is never cut. A row whose
+/// whole cells, separators and the shortest cut of every other column do
+/// not share a line is shown as stacked fields instead, each cell under its
+/// column's name and wrapped (between words, else between graphemes), never
+/// cut; where the rows left still do not fit side by side, the one with
+/// the widest whole cells is stacked next. `title` heads a table whose rows
+/// are all stacked.
+fn fit_rows(
+    columns: &[(&str, Fit)],
+    rows: Vec<Vec<String>>,
+    width: u16,
+    title: &str,
+) -> FittedRows {
+    let rows = rows
+        .into_iter()
+        .map(|row| {
+            row.iter()
+                .map(|cell| escape_terminal_text(cell))
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let room = usize::from(width).saturating_sub(2);
+    let separators = columns.len().saturating_sub(1);
+    let cell = |row: usize, index: usize| UnicodeWidthStr::width(rows[row][index].as_str());
+    let natural = |table: &[usize], index: usize| {
+        table
+            .iter()
+            .map(|row| cell(*row, index))
+            .chain([UnicodeWidthStr::width(columns[index].0)])
+            .max()
+            .unwrap_or(0)
+    };
+    let need = |table: &[usize]| {
+        separators
+            + columns
+                .iter()
+                .enumerate()
+                .map(|(index, (_, fit))| match fit {
+                    Fit::Whole => natural(table, index),
+                    _ => natural(table, index).min(SHORTEST_CUT),
+                })
+                .sum::<usize>()
+    };
+    let whole = |row: usize| {
+        columns
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, fit))| matches!(fit, Fit::Whole))
+            .map(|(index, _)| cell(row, index))
+            .sum::<usize>()
+    };
+    let mut stacked = (0..rows.len())
+        .map(|row| need(&[row]) > room)
+        .collect::<Vec<_>>();
+    let table = loop {
+        let table = (0..rows.len())
+            .filter(|row| !stacked[*row])
+            .collect::<Vec<_>>();
+        if table.is_empty() || need(&table) <= room {
+            break table;
+        }
+        let widest = table
+            .iter()
+            .copied()
+            .rev()
+            .max_by_key(|row| whole(*row))
+            .unwrap_or(table[0]);
+        stacked[widest] = true;
+    };
+
+    let mut widths = columns
+        .iter()
+        .enumerate()
+        .map(|(index, (_, fit))| match fit {
+            Fit::Whole => natural(&table, index),
+            Fit::UpTo(limit) => natural(&table, index).min(*limit),
+            Fit::Rest(minimum) => *minimum,
+        })
+        .collect::<Vec<_>>();
+    let available = room.saturating_sub(separators);
+    // The capped and the remaining columns give way, the widest first; the
+    // rows kept as a table leave each at least its shortest cut.
+    while widths.iter().sum::<usize>() > available {
+        let Some(index) = columns
+            .iter()
+            .enumerate()
+            .filter(|(index, (_, fit))| !matches!(fit, Fit::Whole) && widths[*index] > 1)
+            .max_by_key(|(index, _)| widths[*index])
+            .map(|(index, _)| index)
+        else {
+            break;
+        };
+        widths[index] -= 1;
+    }
+    let rest = available.saturating_sub(
+        columns
+            .iter()
+            .zip(&widths)
+            .filter(|((_, fit), _)| !matches!(fit, Fit::Rest(_)))
+            .map(|(_, width)| width)
+            .sum::<usize>(),
+    );
+    for (index, (_, fit)) in columns.iter().enumerate() {
+        if let Fit::Rest(_) = fit {
+            widths[index] = widths[index].max(rest.min(natural(&table, index)));
+        }
+    }
+    let pad = |text: String, width: usize| {
+        let missing = width.saturating_sub(UnicodeWidthStr::width(text.as_str()));
+        text + &" ".repeat(missing)
+    };
+    let heading = if table.is_empty() {
+        Line::raw(title.to_owned())
+    } else {
+        Line::raw(
+            columns
+                .iter()
+                .zip(&widths)
+                .map(|((header, fit), width)| match fit {
+                    Fit::Whole => pad((*header).to_owned(), *width),
+                    _ => pad(clip_to_width(header, *width), *width),
+                })
+                .collect::<Vec<_>>()
+                .join(" "),
+        )
+    };
+    let label_width = columns
+        .iter()
+        .map(|(header, _)| UnicodeWidthStr::width(*header))
+        .max()
+        .unwrap_or(0)
+        + 1;
+    let value_room = room.saturating_sub(label_width).max(8);
+    let lines = rows
+        .iter()
+        .enumerate()
+        .map(|(row, cells)| {
+            if !stacked[row] {
+                let text = cells
+                    .iter()
+                    .zip(&widths)
+                    .zip(columns)
+                    .map(|((cell, width), (_, fit))| match fit {
+                        Fit::Whole => pad(cell.clone(), *width),
+                        _ => pad(clip_to_width(cell, *width), *width),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                return vec![Line::raw(text)];
+            }
+            let mut lines = Vec::new();
+            for ((header, _), cell) in columns.iter().zip(cells) {
+                for (index, piece) in wrap_words(cell, value_room).into_iter().enumerate() {
+                    let label = if index == 0 {
+                        header.to_lowercase()
+                    } else {
+                        String::new()
+                    };
+                    lines.push(Line::from(vec![
+                        Span::styled(
+                            pad(label, label_width),
+                            Style::default().fg(Color::DarkGray),
+                        ),
+                        Span::raw(piece),
+                    ]));
+                }
+            }
+            lines
+        })
+        .collect();
+    FittedRows {
+        heading,
+        rows: lines,
+    }
+}
+
+/// Fitted tables in one viewport, as one sequence of rows: the first
+/// table's rows, then each later table after a blank line and its heading.
+/// The top line is the heading of the table the first line shown belongs
+/// to. The selected row, counted through every table, is marked, drawn in
+/// the selection style and kept in view; a row taller than the viewport
+/// shows its first lines and says how many follow. Returns how many rows
+/// are wholly shown, which a page key moves.
+fn render_groups(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    groups: &[FittedRows],
+    selected: Option<usize>,
+    theme: Theme,
+) -> usize {
+    struct Shown<'a> {
+        line: &'a Line<'static>,
+        group: usize,
+        row: Option<usize>,
+        heading: bool,
+    }
+    let blank = Line::raw("");
+    let mut content = Vec::new();
+    let mut row_index = 0;
+    for (group_index, group) in groups.iter().enumerate() {
+        if group_index > 0 {
+            content.push(Shown {
+                line: &blank,
+                group: group_index - 1,
+                row: None,
+                heading: false,
+            });
+            content.push(Shown {
+                line: &group.heading,
+                group: group_index,
+                row: None,
+                heading: true,
+            });
+        }
+        for row in &group.rows {
+            for line in row {
+                content.push(Shown {
+                    line,
+                    group: group_index,
+                    row: Some(row_index),
+                    heading: false,
+                });
+            }
+            row_index += 1;
+        }
+    }
+    let height = usize::from(area.height);
+    if height == 0 || groups.is_empty() {
+        return 0;
+    }
+    let shown = height - 1;
+    let span = selected.and_then(|selected| {
+        let first = content.iter().position(|line| line.row == Some(selected))?;
+        let last = content
+            .iter()
+            .rposition(|line| line.row == Some(selected))?;
+        Some((first, last + 1))
+    });
+    let mut offset = match span {
+        Some((first, end)) if end > first + shown => first,
+        Some((_, end)) if end > shown => end - shown,
+        _ => 0,
+    };
+    let group = content.get(offset).map_or(0, |line| line.group);
+    if content.get(offset).is_some_and(|line| line.heading) {
+        offset += 1;
+    }
+    let row_area = |index: usize| Rect {
+        x: area.x,
+        y: area.y + u16::try_from(index).unwrap_or(u16::MAX),
+        width: area.width,
+        height: 1,
+    };
+    let heading_style = Style::default()
+        .fg(theme.muted)
+        .add_modifier(Modifier::BOLD);
+    let mut heading = vec![Span::raw("  ")];
+    heading.extend(groups[group].heading.spans.iter().cloned());
+    frame.render_widget(
+        Paragraph::new(Line::from(heading)).style(heading_style),
+        row_area(0),
+    );
+    let window = &content[offset.min(content.len())..];
+    let cut = span.is_some_and(|(first, end)| first >= offset && end > offset + shown);
+    for (index, line) in window.iter().take(shown).enumerate() {
+        let is_selected = line.row.is_some() && line.row == selected;
+        let mark = if is_selected && span.is_some_and(|(first, _)| first == offset + index) {
+            "› "
+        } else {
+            "  "
+        };
+        let text = if cut && index + 1 == shown {
+            let (_, end) = span.unwrap_or_default();
+            let more = end - (offset + index);
+            Line::styled(
+                format!("… {more} more lines"),
+                Style::default().fg(theme.muted),
+            )
+        } else {
+            line.line.clone()
+        };
+        // The selected row is drawn in the selection style alone: a label's
+        // own colour would invert into a block of its own.
+        let mut spans = vec![Span::raw(mark)];
+        if is_selected {
+            spans.extend(text.spans.into_iter().map(|span| Span::raw(span.content)));
+        } else {
+            spans.extend(text.spans);
+        }
+        let paragraph = Paragraph::new(Line::from(spans).style(text.style));
+        frame.render_widget(
+            if is_selected {
+                paragraph.style(theme.selected)
+            } else if line.heading {
+                paragraph.style(heading_style)
+            } else {
+                paragraph
+            },
+            row_area(index + 1),
+        );
+    }
+    let mut rows = vec![(usize::MAX, 0); row_index];
+    for (index, line) in content.iter().enumerate() {
+        if let Some(row) = line.row {
+            rows[row].0 = rows[row].0.min(index);
+            rows[row].1 = index;
+        }
+    }
+    rows.iter()
+        .filter(|(first, last)| *first >= offset && *last < offset + shown)
+        .count()
+        .max(1)
+}
+
+/// `value` cut to `width` display cells, ending in an ellipsis when cut.
+fn clip_to_width(value: &str, width: usize) -> String {
+    if UnicodeWidthStr::width(value) <= width {
+        return value.to_owned();
+    }
+    let mut clipped = String::new();
+    let mut used = 0;
+    for grapheme in value.graphemes(true) {
+        let cells = UnicodeWidthStr::width(grapheme);
+        if used + cells + 1 > width {
+            break;
+        }
+        clipped.push_str(grapheme);
+        used += cells;
+    }
+    if width > 0 {
+        clipped.push('…');
+    }
+    clipped
+}
+
+/// A labelled value as lines of a pane `width` cells wide, laid out as
+/// [`field_line`] lays it out. The value is escaped, and a value longer
+/// than the space beside the label continues on the next lines under it,
+/// broken between words, or within a word longer than a line.
+fn field_lines(label: &str, value: &str, width: u16, color: Color) -> Vec<Line<'static>> {
+    let room = usize::from(width).saturating_sub(21).max(8);
+    wrap_words(&escape_terminal_text(value), room)
+        .into_iter()
+        .enumerate()
+        .map(|(index, piece)| {
+            if index == 0 {
+                field_line(label, &piece, color)
+            } else {
+                Line::from(vec![
+                    Span::raw(" ".repeat(21)),
+                    Span::styled(piece, Style::default().fg(color)),
+                ])
+            }
+        })
+        .collect()
+}
+
+/// `text` in lines of at most `room` display cells, broken after a space,
+/// or within a word longer than a line; at least one line.
+fn wrap_words(text: &str, room: usize) -> Vec<String> {
+    let mut lines = vec![String::new()];
+    let mut used = 0;
+    for word in text.split_inclusive(' ') {
+        let visible = UnicodeWidthStr::width(word.trim_end_matches(' '));
+        if used > 0 && used + visible > room {
+            lines.push(String::new());
+            used = 0;
+        }
+        for grapheme in word.graphemes(true) {
+            let cells = UnicodeWidthStr::width(grapheme);
+            if used > 0 && used + cells > room && grapheme != " " {
+                lines.push(String::new());
+                used = 0;
+            }
+            if let Some(line) = lines.last_mut() {
+                line.push_str(grapheme);
+            }
+            used += cells;
+        }
+    }
+    for line in &mut lines {
+        let kept = line.trim_end_matches(' ').len();
+        line.truncate(kept);
+    }
+    lines
+}
+
 fn render_officers(frame: &mut Frame<'_>, area: Rect, app: &mut App, theme: Theme) {
     let Some(page) = app.officers.as_ref() else {
         frame.render_widget(
@@ -1330,7 +2671,16 @@ fn render_auth(
     );
 }
 
-fn render_help(frame: &mut Frame<'_>, area: Rect, theme: Theme) {
+/// The controls. The financials view's own keys are listed on its screens,
+/// and F2 on the company while a failed financial load can be shown; every
+/// other screen lists the same controls as before the view.
+fn render_help(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    route: Route,
+    failure_available: bool,
+    theme: Theme,
+) {
     let popup = centered_fixed(
         area,
         area.width.saturating_sub(4).min(78),
@@ -1343,8 +2693,15 @@ fn render_help(frame: &mut Frame<'_>, area: Rect, theme: Theme) {
             .fg(theme.accent)
             .add_modifier(Modifier::BOLD),
     );
+    let financial_keys = match route {
+        Route::Financials | Route::Statement | Route::Line | Route::Evidence => {
+            Some("  Tab statement details · PgUp/PgDn line fields · F2 error details")
+        }
+        Route::Detail if failure_available => Some("  F2 error details"),
+        _ => None,
+    };
     let help = if popup.height >= 18 {
-        vec![
+        let mut help = vec![
             heading,
             Line::raw(""),
             Line::raw("Query"),
@@ -1354,7 +2711,10 @@ fn render_help(frame: &mut Frame<'_>, area: Rect, theme: Theme) {
             Line::raw("Results and views"),
             Line::raw("  ↑/↓ or j/k select · PgUp/PgDn · Enter open · / query"),
             Line::raw("  g/G first/last · o officers · i identifiers · h ownership · r refresh"),
-            Line::raw("  a auth · Esc back"),
+            Line::raw("  f financials · a auth · Esc back"),
+        ];
+        help.extend(financial_keys.map(Line::raw));
+        help.extend([
             Line::raw(""),
             Line::raw("Global"),
             Line::raw("  F1 help · Ctrl+C cancel/exit · Ctrl+Q quit · Ctrl+Z suspend (Unix)"),
@@ -1363,14 +2723,15 @@ fn render_help(frame: &mut Frame<'_>, area: Rect, theme: Theme) {
                 "Headless parity includes cgd documents get <doc_id> --metadata",
                 Style::default().fg(theme.muted),
             ),
-        ]
+        ]);
+        help
     } else {
         vec![
             heading,
             Line::raw("Tab mode · Enter submit/open · ↑/↓ select"),
             Line::raw("←/→ edit · Ctrl+W word · Ctrl+U clear"),
             Line::raw("/ query · a auth · r refresh · Esc back"),
-            Line::raw("o officers · i identifiers · h ownership"),
+            Line::raw("o officers · i identifiers · h ownership · f financials"),
             Line::raw("F1/Esc close · Ctrl+C cancel · Ctrl+Q quit"),
             Line::styled(
                 "Headless commands remain available.",
@@ -1387,7 +2748,10 @@ fn render_help(frame: &mut Frame<'_>, area: Rect, theme: Theme) {
 }
 
 fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme) {
-    let notice = app.notice.as_deref().unwrap_or("ready");
+    // A notice and a request ID can carry a server's text: escaped here,
+    // where they reach the terminal, and kept as served in the state.
+    let notice = escape_terminal_text(app.notice.as_deref().unwrap_or("ready"));
+    let notice = notice.as_str();
     let notice_color = if notice.starts_with("failed") {
         theme.bad
     } else if app.loading {
@@ -1412,7 +2776,7 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme) {
         );
         if let Some(request_id) = app.request_id.as_deref() {
             frame.render_widget(
-                Paragraph::new(format!("request {request_id} "))
+                Paragraph::new(format!("request {} ", escape_terminal_text(request_id)))
                     .alignment(Alignment::Right)
                     .style(Style::default().fg(theme.muted)),
                 request_area,
@@ -1510,37 +2874,296 @@ fn query_window(query: &str, cursor: usize, max_width: usize) -> (String, u16) {
     (visible, width_before_cursor as u16)
 }
 
-fn contextual_hints(app: &App, width: u16) -> &'static str {
+/// The keys of the screen shown, the longest wording that fits the width
+/// within its layout: below 75 columns every screen has the short one. A
+/// failed financial load shown on the status line adds F2 first.
+fn contextual_hints(app: &App, width: u16) -> String {
     if app.overlay == Some(Overlay::Help) {
-        return "F1/Esc close help · Ctrl+Q quit ";
+        return "F1/Esc close help · Ctrl+Q quit ".to_owned();
     }
-    if width < 75 {
-        return "F1 help · Ctrl+Q quit ";
+    if let Some(Overlay::Details(_)) = app.overlay {
+        return longest_fitting(
+            width,
+            &[
+                "↑/↓ PgUp/PgDn Home/End scroll · Esc close · Ctrl+Q quit ",
+                "↑/↓ PgUp/PgDn scroll · Esc close · Ctrl+Q quit ",
+                "Esc close · Ctrl+Q quit ",
+            ],
+        )
+        .to_owned();
     }
+    let variants: &[&'static str] = if width < 75 {
+        &["F1 help · Ctrl+Q quit "]
+    } else {
+        route_hints(app, width)
+    };
+    if app.failure.is_some() {
+        let variants = variants
+            .iter()
+            .map(|hint| format!("F2 error details · {hint}"))
+            .chain(["F2 error details · F1 help · Ctrl+Q quit ".to_owned()])
+            .collect::<Vec<_>>();
+        return variants
+            .iter()
+            .find(|hint| UnicodeWidthStr::width(hint.as_str()) <= usize::from(width))
+            .unwrap_or(&variants[variants.len() - 1])
+            .clone();
+    }
+    longest_fitting(width, variants).to_owned()
+}
+
+/// The first of `variants`, longest first, whose display width fits.
+fn longest_fitting(width: u16, variants: &[&'static str]) -> &'static str {
+    variants
+        .iter()
+        .copied()
+        .find(|hint| UnicodeWidthStr::width(*hint) <= usize::from(width))
+        .unwrap_or(variants[variants.len() - 1])
+}
+
+/// The wordings of the keys of the screen shown, longest first.
+fn route_hints(app: &App, width: u16) -> &'static [&'static str] {
     match (app.route, app.focus) {
         (Route::Search, Focus::Query) => {
-            "Enter submit · Tab mode · ↓ results · F1 help · Ctrl+Q quit "
+            &["Enter submit · Tab mode · ↓ results · F1 help · Ctrl+Q quit "]
         }
         (Route::Search, Focus::Results) => {
-            "↑/↓ select · Enter open · / query · F1 help · Ctrl+Q quit "
+            &["↑/↓ select · Enter open · / query · F1 help · Ctrl+Q quit "]
         }
-        (Route::Detail, _) if width < 100 => {
-            "o officers · i identifiers · h ownership · Esc back · F1 help "
-        }
-        (Route::Detail, _) => {
-            "o officers · i identifiers · h ownership · r refresh · Esc back · F1 help · Ctrl+Q quit "
-        }
-        (Route::Identifiers, _) => "↑/↓ select · Esc company · F1 help · Ctrl+Q quit ",
+        // The company's profile is laid out for 100 columns and more; each
+        // layout shows the longest wording that fits it.
+        (Route::Detail, _) if width < 100 => &[
+            "o officers · i identifiers · h ownership · f financials · Esc back · F1 help ",
+            "o officers · i identifiers · h ownership · f financials · Esc back ",
+        ],
+        (Route::Detail, _) => &[
+            "o officers · i identifiers · h ownership · f financials · r refresh · Esc back · F1 help · Ctrl+Q quit ",
+            "o officers · i identifiers · h ownership · f financials · r refresh · Esc back · F1 help ",
+        ],
+        (Route::Identifiers, _) => &["↑/↓ select · Esc company · F1 help · Ctrl+Q quit "],
         (Route::Ownership, _) if app.ownership_fields.is_some() => {
-            "↑/↓ scroll · Esc list · F1 help · Ctrl+Q quit "
+            &["↑/↓ scroll · Esc list · F1 help · Ctrl+Q quit "]
         }
-        (Route::Ownership, _) => {
-            "↑/↓ select · r refresh · Esc company · F1 help · Ctrl+Q quit "
+        (Route::Ownership, _) => &["↑/↓ select · r refresh · Esc company · F1 help · Ctrl+Q quit "],
+        (Route::Officers, _) => &["↑/↓ select · r refresh · Esc company · F1 help · Ctrl+Q quit "],
+        (Route::Financials, _) if !app.financials_have_rows() => {
+            &["r refresh · Esc company · F1 help · Ctrl+Q quit "]
         }
-        (Route::Officers, _) => "↑/↓ select · r refresh · Esc company · F1 help · Ctrl+Q quit ",
-        (Route::Document, _) => "↑/↓ fields · r refresh · Esc back · F1 help · Ctrl+Q quit ",
-        (Route::Auth, _) => "a retry · Esc back · F1 help · Ctrl+Q quit ",
+        (Route::Financials, _) => &[
+            "↑/↓ select · Enter statement · Tab details · r refresh · Esc company · F1 help · Ctrl+Q quit ",
+            "↑/↓ select · Enter statement · Tab details · r refresh · Esc company · F1 help ",
+            "↑/↓ select · Enter statement · Tab details · Esc company · F1 help ",
+            "↑/↓ select · Enter statement · Tab details · Esc company ",
+        ],
+        (Route::Statement, _) if !app.statement_has_lines() => {
+            &["r refresh · Esc statements · F1 help · Ctrl+Q quit "]
+        }
+        (Route::Statement, _) => &[
+            "↑/↓ select · Enter open · r refresh · Esc statements · F1 help · Ctrl+Q quit ",
+            "↑/↓ select · Enter open · r refresh · Esc statements · F1 help ",
+            "↑/↓ select · Enter open · Esc statements · F1 help ",
+        ],
+        (Route::Line, _) if !app.line_has_facts() => &[
+            "PgUp/PgDn Home/End fields · r refresh · Esc statement · F1 help · Ctrl+Q quit ",
+            "PgUp/PgDn fields · r refresh · Esc statement · F1 help · Ctrl+Q quit ",
+            "PgUp/PgDn fields · r refresh · Esc statement · F1 help ",
+        ],
+        (Route::Line, _) => &[
+            "↑/↓ fact · Enter evidence · PgUp/PgDn Home/End fields · r refresh · Esc statement · F1 help · Ctrl+Q quit ",
+            "↑/↓ fact · Enter evidence · PgUp/PgDn Home/End fields · r refresh · Esc statement · F1 help ",
+            "↑/↓ fact · Enter evidence · PgUp/PgDn fields · r refresh · Esc statement · F1 help ",
+            "↑/↓ fact · Enter evidence · PgUp/PgDn fields · r refresh · Esc statement ",
+        ],
+        (Route::Evidence, _) if !app.evidence_served() => {
+            &["r refresh · Esc line · F1 help · Ctrl+Q quit "]
+        }
+        (Route::Evidence, _) => &[
+            "↑/↓ PgUp/PgDn scroll · r refresh · Esc line · F1 help · Ctrl+Q quit ",
+            "↑/↓ scroll · r refresh · Esc line · F1 help · Ctrl+Q quit ",
+            "↑/↓ scroll · r refresh · Esc line · F1 help ",
+        ],
+        (Route::Document, _) => &["↑/↓ fields · r refresh · Esc back · F1 help · Ctrl+Q quit "],
+        (Route::Auth, _) => &["a retry · Esc back · F1 help · Ctrl+Q quit "],
     }
+}
+
+/// Text of the financials view on its own, over the screen it was opened
+/// from and between the header and the footer, which keeps its keys: the
+/// whole of a failed load, the selected statement, or the selected absent
+/// key. It wraps, never cuts, and scrolls by line and by page.
+fn render_details(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    app: &mut App,
+    details: Details,
+    theme: Theme,
+) {
+    let body = Rect {
+        y: area.y + 2,
+        height: area.height.saturating_sub(4),
+        ..area
+    };
+    let width = area.width.saturating_sub(4).min(100);
+    let inner_width = width.saturating_sub(2);
+    let (title, lines) = match details {
+        Details::Failure => (" error details ", failure_lines(app, inner_width, theme)),
+        Details::Statement => (
+            " statement details ",
+            statement_details(app, inner_width, theme),
+        ),
+        Details::AbsentKey => (" absent key ", absent_key_lines(app, inner_width, theme)),
+    };
+    // Details of a screen whose refresh failed carry its label on every page.
+    let stale = match details {
+        Details::Failure => false,
+        Details::Statement => app.financials.as_ref().is_some_and(|view| view.stale),
+        Details::AbsentKey => app.statement.as_ref().is_some_and(|view| view.stale),
+    };
+    let total = lines.len();
+    let height = u16::try_from(total + 2)
+        .unwrap_or(u16::MAX)
+        .min(body.height);
+    let popup = centered_fixed(body, width, height);
+    let shown = usize::from(popup.height.saturating_sub(2));
+    let first = app.details_scroll.min(total.saturating_sub(shown));
+    app.details_scroll = first;
+    app.details_page_rows.set(shown.max(1));
+    let mut block = Block::default().borders(Borders::ALL).title(title);
+    if stale {
+        block = block.title(
+            Line::from(Span::styled(
+                " previous response; refresh failed ",
+                Style::default().fg(theme.warn).add_modifier(Modifier::BOLD),
+            ))
+            .right_aligned(),
+        );
+    }
+    block = block.title_bottom(
+        Line::from(if total > shown {
+            format!(
+                " {}–{} of {total} · Esc close ",
+                first + 1,
+                (first + shown).min(total)
+            )
+        } else {
+            " Esc close ".to_owned()
+        })
+        .right_aligned(),
+    );
+    frame.render_widget(Clear, popup);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .scroll((u16::try_from(first).unwrap_or(u16::MAX), 0)),
+        popup,
+    );
+}
+
+/// The failed load as served, escaped: its message and request ID, and what
+/// a refused refresh closed.
+fn failure_lines(app: &App, width: u16, theme: Theme) -> Vec<Line<'static>> {
+    let Some(failure) = app.failure.as_ref() else {
+        return vec![Line::raw("No failed load.")];
+    };
+    let mut lines = field_lines("failed", &failure.message, width, theme.bad);
+    lines.extend(field_lines(
+        "request",
+        failure.request_id.as_deref().unwrap_or("n/a"),
+        width,
+        Color::Reset,
+    ));
+    if failure.dropped {
+        lines.extend(field_lines(
+            "note",
+            "the refresh was refused, so the financials view closed and every statement and fact it had shown was dropped; f reads the statements again",
+            width,
+            theme.warn,
+        ));
+    }
+    lines
+}
+
+/// The selected statement of the list in full: its ID, header, comparison
+/// period, accounting standard and every source document, and the list's
+/// notes.
+fn statement_details(app: &App, width: u16, theme: Theme) -> Vec<Line<'static>> {
+    let (Some(view), Some(item)) = (app.financials.as_ref(), app.selected_statement()) else {
+        return vec![Line::raw("No statement selected.")];
+    };
+    let header = &item.header;
+    let mut lines = field_lines("statement", item.financial_id.as_str(), width, theme.accent);
+    for (label, value) in [
+        (
+            "kind",
+            format!(
+                "{} · {} · {} {}",
+                header.kind,
+                header.reporting_scope,
+                header.fiscal_period,
+                header
+                    .fiscal_year
+                    .map_or_else(|| "n/a".to_owned(), |year| year.to_string())
+            ),
+        ),
+        ("period", statement_period(&header.period)),
+        (
+            "comparative period",
+            header
+                .comparative_period
+                .as_ref()
+                .map_or_else(|| "n/a".to_owned(), statement_period),
+        ),
+        ("currency", header.currency.clone()),
+        (
+            "accounting standard",
+            optional(header.accounting_standard.as_deref()),
+        ),
+    ] {
+        lines.extend(field_lines(label, &value, width, Color::Reset));
+    }
+    for source in &item.sources {
+        lines.extend(field_lines(
+            "source",
+            &source_text(source),
+            width,
+            Color::Reset,
+        ));
+        for (label, value) in [
+            ("language", source.language.as_deref()),
+            ("licence", source.licence.as_deref()),
+            ("attribution", source.attribution.as_deref()),
+        ] {
+            if let Some(value) = value {
+                lines.extend(field_lines(label, value, width, Color::Reset));
+            }
+        }
+    }
+    if let Some(page) = view.list.served() {
+        let notes = financials_notes(page, width, theme);
+        if !notes.is_empty() {
+            lines.push(Line::raw(""));
+            lines.extend(notes);
+        }
+    }
+    lines
+}
+
+/// The selected absent key in full: the key, its catalog name and the
+/// reason the statement gives.
+fn absent_key_lines(app: &App, width: u16, theme: Theme) -> Vec<Line<'static>> {
+    let (Some(view), Some(absent)) = (app.statement.as_ref(), app.selected_absent()) else {
+        return vec![Line::raw("No absent key selected.")];
+    };
+    let mut lines = field_lines("absent key", &absent.key, width, theme.accent);
+    lines.extend(field_lines("name", &absent.name, width, Color::Reset));
+    lines.extend(field_lines("reason", &absent.reason, width, theme.warn));
+    lines.extend(field_lines(
+        "statement",
+        view.financial_id.as_str(),
+        width,
+        Color::Reset,
+    ));
+    lines
 }
 
 #[cfg(test)]
@@ -2767,5 +4390,303 @@ mod tests {
 
         assert_eq!(visible, "hij🙂k");
         assert_eq!(column, 5);
+    }
+
+    /// The company of the financial fixtures with its list, its income
+    /// statement (the first line selected) and Example E loaded.
+    fn financial_app() -> App {
+        use crate::tui::app::financial_fixtures::{fact, list, statement, COMPANY_ID, INCOME_ID};
+        use crate::tui::app::{FactEvidenceView, FinancialsView, StatementView};
+
+        let mut app = App::new(&[], crate::tui::DEFAULT_TUI_SEARCH_PAGE_SIZE);
+        app.detail = Some(
+            serde_json::from_value(serde_json::json!({
+                "id": COMPANY_ID,
+                "object": "company",
+                "lifecycle": {"status": "active"},
+                "name": "Example Robotics Oy"
+            }))
+            .unwrap(),
+        );
+        app.financials = Some(FinancialsView {
+            company_id: COMPANY_ID.parse().unwrap(),
+            list: FinancialAnswer::Served(serde_json::from_value(list()).unwrap()),
+            request_id: Some("req_list".to_owned()),
+            stale: false,
+        });
+        let statement: crate::client::Envelope<crate::client::FinancialStatementResource> =
+            serde_json::from_value(statement()).unwrap();
+        app.statement = Some(StatementView {
+            financial_id: INCOME_ID.parse().unwrap(),
+            statement: FinancialAnswer::Served(statement.data),
+            request_id: Some("req_statement".to_owned()),
+            stale: false,
+        });
+        let fact: crate::client::Envelope<FactResource> = serde_json::from_value(fact()).unwrap();
+        app.fact_evidence = Some(FactEvidenceView {
+            fact_id: fact.data.id.clone(),
+            column: "own period",
+            fact: FinancialAnswer::Served(fact.data),
+            stale: false,
+        });
+        app
+    }
+
+    /// The rendered text of every scroll position of the evidence, one line
+    /// per terminal row, with the border and the label column dropped.
+    fn evidence_text(terminal: &mut Terminal<TestBackend>, app: &mut App) -> String {
+        let mut text = Vec::new();
+        for scroll in 0..80 {
+            app.evidence_scroll = scroll;
+            let lines = draw(terminal, app);
+            text.extend(
+                lines
+                    .iter()
+                    .filter(|line| line.starts_with('│'))
+                    .map(|line| line.trim_matches('│').to_owned()),
+            );
+        }
+        text.join("\n")
+    }
+
+    /// At every supported size each financial screen draws, the selected
+    /// row's amounts, periods and IDs print whole (never cut, never
+    /// regrouped) and no line of the evidence is lost: a long value
+    /// continues under its label.
+    #[test]
+    fn financial_screens_print_whole_amounts_and_ids_at_every_supported_size() {
+        use crate::tui::app::financial_fixtures::{INCOME_ID, LONG_AMOUNT, REVENUE_FACT_ID};
+
+        for (width, height) in [(60, 12), (80, 24), (100, 30), (120, 32), (160, 45)] {
+            let mut app = financial_app();
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let size = format!("{width} × {height}");
+
+            app.route = Route::Financials;
+            let lines = draw(&mut terminal, &mut app);
+            assert_eq!(lines.len(), usize::from(height));
+            let selected = lines
+                .iter()
+                .find(|line| line.contains("› "))
+                .unwrap_or_else(|| panic!("no selected statement at {size}\n{lines:#?}"));
+            assert!(
+                selected.contains("income_statement")
+                    && selected.contains("2025-01-01..2025-12-31"),
+                "{size}: {selected}"
+            );
+            if width >= 110 {
+                assert!(selected.contains(INCOME_ID), "{size}: {selected}");
+            }
+
+            app.route = Route::Statement;
+            let lines = draw(&mut terminal, &mut app);
+            let selected = lines
+                .iter()
+                .find(|line| line.contains("› "))
+                .unwrap_or_else(|| panic!("no selected line at {size}\n{lines:#?}"));
+            assert!(
+                selected.contains(LONG_AMOUNT) && selected.contains("39870000"),
+                "{size}: {selected}"
+            );
+
+            // Where column, value and fact ID cannot share a line, the
+            // fact's cells are stacked, each whole.
+            app.route = Route::Line;
+            let lines = draw(&mut terminal, &mut app);
+            if width >= 80 {
+                let selected = lines
+                    .iter()
+                    .find(|line| line.contains("› own period"))
+                    .unwrap_or_else(|| panic!("no selected fact at {size}\n{lines:#?}"));
+                assert!(
+                    selected.contains(REVENUE_FACT_ID) && selected.contains(LONG_AMOUNT),
+                    "{size}: {selected}"
+                );
+            } else {
+                let first = lines
+                    .iter()
+                    .position(|line| line.contains("› column  own period"))
+                    .unwrap_or_else(|| panic!("no selected fact at {size}\n{lines:#?}"));
+                assert!(
+                    lines[first + 1].contains(&format!("value   {LONG_AMOUNT}"))
+                        && lines[first + 2].contains(&format!("fact id {REVENUE_FACT_ID}")),
+                    "{size}\n{lines:#?}"
+                );
+            }
+
+            app.route = Route::Evidence;
+            let text = evidence_text(&mut terminal, &mut app);
+            for field in [
+                "display value        (346)",
+                "scale                3",
+                "negated              no",
+                "local name           Liikevoitto (-tappio)",
+                "section heading      Tuloslaskelma",
+                "period heading       1.1.–31.12.2025",
+                "image                available",
+            ] {
+                assert!(text.contains(field), "{size}: {field}\n{text}");
+            }
+            let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            for whole in [
+                "region value p.4 x 0.6182 y 0.4127 w 0.0831 h 0.0119",
+                "image file cgd facts evidence-image fact_03f6j9n2r5v8y1b4e7h0m3q6t9 q89sbh5mbvv1c0dy --out <path>",
+            ] {
+                assert!(words.contains(whole), "{size}: {whole}\n{text}");
+            }
+            assert!(
+                !text.contains("image size") && !text.contains("image highlight"),
+                "{size}: the terminal shows no image plan\n{text}"
+            );
+        }
+    }
+
+    /// The absent keys follow the lines with their reason, and the
+    /// conflicting line prints `conflicting` with the facts it names.
+    #[test]
+    fn statement_shows_the_absent_keys_and_the_conflicting_line() {
+        use crate::tui::app::financial_fixtures::CONFLICTING_FACT_IDS;
+
+        let mut app = financial_app();
+        let mut terminal = Terminal::new(TestBackend::new(120, 32)).unwrap();
+        app.route = Route::Statement;
+        let lines = draw(&mut terminal, &mut app);
+        let words = |prefix: &str| {
+            lines
+                .iter()
+                .map(|line| line.trim_matches('│').trim_start_matches("› ").trim())
+                .find(|line| line.starts_with(prefix))
+                .unwrap_or_else(|| panic!("no {prefix}\n{lines:#?}"))
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            words("current_assets"),
+            [
+                "current_assets",
+                "Current",
+                "assets",
+                "current_assets",
+                "conflicting",
+                "n/a",
+                "n/a"
+            ]
+        );
+        assert_eq!(
+            words("cash_and_cash_equivalents"),
+            [
+                "cash_and_cash_equivalents",
+                "Cash",
+                "and",
+                "cash",
+                "equivalents",
+                "not_found"
+            ]
+        );
+        assert_eq!(words("ABSENT KEY"), ["ABSENT", "KEY", "NAME", "REASON"]);
+
+        app.statement_selection = 2;
+        app.route = Route::Line;
+        let lines = draw(&mut terminal, &mut app);
+        for fact_id in CONFLICTING_FACT_IDS {
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains(&format!("conflicting n/a   {fact_id}"))),
+                "{fact_id}\n{lines:#?}"
+            );
+        }
+        assert!(lines
+            .iter()
+            .any(|line| line.starts_with("│state                conflicting")));
+    }
+
+    /// Filed wording reaches the terminal escaped, controls and bidi
+    /// formatting characters alike, on the statement and the line; a cell
+    /// cut to its column ends in an ellipsis.
+    #[test]
+    fn financial_wording_is_escaped_and_a_cut_cell_ends_in_an_ellipsis() {
+        let mut app = financial_app();
+        if let Some(FinancialAnswer::Served(statement)) =
+            app.statement.as_mut().map(|view| &mut view.statement)
+        {
+            statement.line_items[0].local_name =
+                "Liikevaihto \u{1b}]52;c;YXVkaXQ=\u{7} \u{202e}yhteensä".to_owned();
+        }
+        let mut terminal = Terminal::new(TestBackend::new(120, 32)).unwrap();
+        for route in [Route::Statement, Route::Line] {
+            app.route = route;
+            let lines = draw(&mut terminal, &mut app);
+            let text = lines.join("\n");
+            assert!(
+                !text.contains('\u{1b}') && !text.contains('\u{202e}') && !text.contains('\u{7}'),
+                "{route:?}\n{text}"
+            );
+            assert!(
+                text.contains("Liikevaihto \\u{1b}]52;c;"),
+                "{route:?}\n{text}"
+            );
+        }
+        app.route = Route::Line;
+        let lines = draw(&mut terminal, &mut app);
+        assert!(
+            lines.iter().any(|line| line.starts_with(
+                "│local name           Liikevaihto \\u{1b}]52;c;YXVkaXQ=\\u{7} \\u{202e}yhteensä"
+            )),
+            "{lines:#?}"
+        );
+
+        assert_eq!(clip_to_width("Vastaavaa yhteensä", 10), "Vastaavaa…");
+        assert_eq!(clip_to_width("現金預金", 5), "現金…");
+        assert_eq!(clip_to_width("revenue", 7), "revenue");
+    }
+
+    /// A value wraps between words where it can, within a word longer than
+    /// a line where it must, and loses nothing.
+    #[test]
+    fn a_long_value_wraps_between_words() {
+        assert_eq!(
+            wrap_words("synthetic_regional_register · pdf · filed 2025-04-22", 20),
+            [
+                "synthetic_regional_r",
+                "egister · pdf ·",
+                "filed 2025-04-22"
+            ]
+        );
+        assert_eq!(wrap_words("", 8), [""]);
+        assert_eq!(wrap_words("1 000 EUR", 20), ["1 000 EUR"]);
+    }
+
+    /// A 451 is the screen's own message: what is withheld, the API's code
+    /// and detail as served, and the keys that apply.
+    #[test]
+    fn a_withheld_list_is_the_views_own_message() {
+        let mut app = financial_app();
+        if let Some(view) = app.financials.as_mut() {
+            view.list = FinancialAnswer::Restricted(
+                "source_rights_restricted: The company's matching financial statements come \
+                 only from sources not cleared for this use, so none is served."
+                    .to_owned(),
+            );
+        }
+        app.route = Route::Financials;
+        for (width, height) in [(60, 12), (120, 32)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let lines = draw(&mut terminal, &mut app);
+            let text = lines.join("\n");
+            assert!(
+                text.contains("│Withheld (451): no statement of this company"),
+                "{text}"
+            );
+            assert!(
+                text.contains("│source_rights_restricted: The company's"),
+                "{text}"
+            );
+            if width >= 75 {
+                assert!(text.contains("r refresh · Esc company"), "{text}");
+            }
+            assert!(!text.contains("Enter: statement"), "{text}");
+        }
     }
 }

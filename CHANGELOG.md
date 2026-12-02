@@ -1,5 +1,83 @@
 # Changelog
 
+## 0.4.0 — 2026-12-02
+
+At release, no customer key has `financials:read`, the scope required to read
+statements, financial facts and their evidence images.
+
+- **Breaking:** Headless reads now exit `4` for a source rights problem (HTTP 451).
+  - When the API returns a `source_rights_restricted` problem, the exit code
+    changes from `70` to `4` in every output mode. The message on stderr and
+    the request ID are unchanged. A complete 451 response with an empty or
+    non-problem body still exits `70`. A request deadline still exits `9`.
+  - Exit `4` now means a missing scope or entitlement, or a source that is not
+    cleared for the data. Scripts that read `70` as a source rights refusal
+    need to read `4`; stderr names `source_rights_restricted` for this refusal.
+- New `financials list` and `financials get` read a company's financial statements.
+  - `financials list` returns statement summaries newest first, without line
+    values. The table shows period, currency, comparison period when present,
+    source systems and filing dates. JSON, JSONL and CSV include document IDs.
+    `--kind`, `--reporting-scope`, `--fiscal-year-from`, `--fiscal-year-to` and
+    `--limit` narrow the list.
+  - `financials get` reads one statement by its `fin_` ID. The table shows its
+    sources, lines and known absent keys. Amounts retain their decimal strings.
+    Each reported value names its fact and gives the available filing location.
+    A comparative-only line has only a comparison value. A conflicting line
+    has no single value. JSON and JSONL include the full statement. CSV has
+    one row per line or absent key. Both commands print IDs alone with `--quiet`.
+  - Both need the `companies:read` and `financials:read` scopes; a key without
+    them exits `4`. A statement whose sources are not cleared for financial
+    values is left out of the list and counted on stderr. A read that finds
+    only such statements names `source_rights_restricted` and exits `4`.
+- `facts get` traces a visible financial fact to its amount, statements and evidence.
+  - The trace includes the filed text and location when supplied. A hidden
+    Inline XBRL entry can lack printed text. Locations can identify PDF page
+    regions, an XBRL element, a JSON pointer or a table cell. The table and
+    JSON formats show PDF regions. CSV gives the value's page. `--quiet` prints
+    the fact ID.
+  - A financial fact also needs the `financials:read` scope.
+  - The CSV header gains 25 columns at its end; the first 53 keep their order
+    and meaning.
+- New `facts evidence-image` saves the image of a financial fact's PDF evidence entry.
+  - The PNG shows about one page of the filed document around the value, the
+    value outlined unless `--highlight none` is given, with an attribution
+    footer. `--dpr` asks for a pixel ratio of 1, 2 or 3.
+  - `--out <PATH>` saves a file, published only when its SHA-256 matches the
+    server's. It prints the saved-file record, or just the path with `--quiet`.
+    Replacing an existing file requires `--force`. `--out -` writes the PNG to
+    stdout when stdout is not a terminal.
+  - It needs the `facts:read`, `companies:read`, `financials:read` and
+    `evidence:images` scopes.
+- The terminal UI opens a company's financial statements with `f`.
+  - Enter opens a statement, then a line with its fields, then the fact behind
+    its value with each evidence entry. `F1` lists the view's keys.
+  - A list, statement or fact withheld for source rights shows a screen that
+    says so.
+- `facts get` reads a fact of a family this version does not know instead of failing.
+  - JSON and JSONL print the fact as served. The table and CSV print its
+    identity and family, and a `notice:` line on stderr names the family. The
+    command exits `0`.
+- `companies relationships` shows each unit's kind in a last `KIND` column, `kind` in CSV.
+  - The cell reads `branch`, `foreign_registration` or `subunit` when the API
+    states it, and is empty otherwise.
+- The terminal UI removes what a read had shown when that read is refused.
+  - A 401, 403, 404 or 451 on a search, resolve, company, officers, document,
+    ownership or financial read removes what that read had shown as soon as the
+    response headers arrive, also when the read is then cancelled. A caller check (`a`)
+    refused with 401 also clears the previous caller's results.
+  - Only a fresh read shows the content again. A failure that is not a
+    refusal, such as a rate limit or a 5xx, keeps the previous content.
+- `cargo binstall cgd` can install prebuilt archives from GitHub Releases.
+  - Published archives for Linux, macOS and Windows have checksums, CycloneDX
+    SBOMs and build provenance. The Intel macOS archive is best effort.
+    The README explains how to verify an archive.
+    The macOS and Windows executables carry no publisher signature yet.
+  - If the Release has no archive for the target, `cargo binstall cgd` falls
+    back to building from source.
+- The security policy supports the latest published 0.4.x release; upgrade from 0.3.x.
+
+Released with public API contract `0.6.0`.
+
 ## 0.3.1 — 2026-11-25
 
 This is the first release published since 0.1.0-alpha.2. The changes below are those since 0.3.0. Upgrading from 0.1.0-alpha.2 also brings every change listed under 0.3.0 and 0.2.1 in `CHANGELOG.md`. Six of those are marked breaking, among them resolve and search over HTTP `QUERY`, bare `cgd` printing help, `--address-country` in place of `--country`, and `company_status` as an object.

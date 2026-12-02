@@ -436,7 +436,7 @@ checksum = "613afe47fcd5fac7ccf1db93babcb082c5994d996f20b8b159f2ad1658eb5724"
 
 [[package]]
 name = "cgd"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "atomic-write-file",
  "axum",
@@ -453,6 +453,7 @@ dependencies = [
  "rand 0.10.3",
  "ratatui",
  "reqwest",
+ "ring",
  "rpassword",
  "serde",
  "serde_json",

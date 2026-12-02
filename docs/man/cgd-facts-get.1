@@ -8,7 +8,7 @@ cgd\-facts\-get \- Get one fact by permanent fact_ identifier
 .SH DESCRIPTION
 Get one fact by permanent fact_ identifier.
 .PP
-The fact\*(Aqs identity and lifecycle and, while it is visible, its assertion: status, value, binding and statement as written, events and evidence. A restricted, split or tombstoned fact is its identity alone. Requires facts:read and companies:read, and ownership:read for an ownership fact; a fact the credential may not read answers as an unknown ID.
+The fact\*(Aqs identity and lifecycle and, while it is visible, its assertion: status, value, binding and statement as written, events and evidence. A financial fact has no events: it prints its amount, the statements that show it, and each evidence entry with the value as printed and where it stands in the filed document. A restricted, split or tombstoned fact is its identity alone. Requires facts:read and companies:read, with ownership:read for an ownership fact and financials:read for a financial fact; a fact the credential may not read answers as an unknown ID.
 .SH OPTIONS
 .TP
 \fB\-\-profile\fR \fI<PROFILE>\fR

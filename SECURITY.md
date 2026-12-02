@@ -13,7 +13,7 @@ best-effort basis for the latest published release.
 
 | Release | Security support |
 | --- | --- |
-| Latest published `0.3.x` release | Best-effort security fixes |
+| Latest published `0.4.x` release | Best-effort security fixes |
 | Older releases | Upgrade to the latest release |
 | Untagged source snapshots | Not supported as releases |
 

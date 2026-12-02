@@ -23,7 +23,7 @@ mod tui;
 use cli::{AuthSubcommand, Cli, Command, ConfigSubcommand};
 use config::{EffectiveConfig, OutputFormat};
 use error::{CgdError, ExitStatus};
-use output::{escape_terminal_controls, Renderer};
+use output::{escape_terminal_text, Renderer};
 
 /// Returns the compiled command tree for repository-owned documentation tools.
 ///
@@ -67,10 +67,10 @@ pub async fn entrypoint() -> std::process::ExitCode {
                 let _ = writeln!(
                     stderr,
                     "error: {}",
-                    escape_terminal_controls(&error.to_string())
+                    escape_terminal_text(&error.to_string())
                 );
                 if let Some(request_id) = error.request_id() {
-                    let _ = writeln!(stderr, "request: {}", escape_terminal_controls(request_id));
+                    let _ = writeln!(stderr, "request: {}", escape_terminal_text(request_id));
                 }
             }
             std::process::ExitCode::from(status.code())
@@ -129,12 +129,15 @@ async fn run<W: Write, E: Write>(
         CgdError::Internal(format!("cannot initialize signal handling: {error}"))
     })?;
     let operation = commands::execute(cli, command, &config, stdout, stderr);
+    // The signal arm is polled first, so its listeners are registered before
+    // the operation can create a file that an interruption must remove.
     tokio::select! {
-        result = operation => result,
+        biased;
         signal = shutdown.recv() => {
             signal.map_err(|error| CgdError::Internal(format!("cannot listen for interruption: {error}")))?;
             Err(CgdError::Interrupted)
         }
+        result = operation => result,
     }
 }
 

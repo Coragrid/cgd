@@ -1,6 +1,6 @@
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
-.TH cgd 1  "cgd 0.3.1"
+.TH cgd 1  "cgd 0.4.0"
 .SH NAME
 cgd \- Source\-linked private\-market data from Coragrid. Stdout is data and stderr is diagnostics.
 .SH SYNOPSIS
@@ -69,8 +69,11 @@ Resolve a name, domain, external identifier, or Coragrid company ID
 cgd\-companies(1)
 Search and retrieve canonical companies
 .TP
+cgd\-financials(1)
+Read a company\*(Aqs financial statements and their lines
+.TP
 cgd\-facts(1)
-Trace relationship and ownership facts to their evidence
+Trace relationship, ownership and financial facts to their evidence
 .TP
 cgd\-documents(1)
 Inspect rights\-qualified source document metadata
@@ -84,4 +87,4 @@ Generate deterministic shell completions
 cgd\-version(1)
 Print detailed client version information
 .SH VERSION
-v0.3.1
+v0.4.0
